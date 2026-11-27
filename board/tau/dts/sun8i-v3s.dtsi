@@ -46,6 +46,14 @@
 #include <dt-bindings/reset/sun8i-v3s-ccu.h>
 #include <dt-bindings/clock/sun8i-de2.h>
 
+/*
+ * Tau builds this DTS with both Linux and U-Boot headers. Alias the
+ * older U-Boot 2024.07 name so both builds use the same CSI clock ID.
+ */
+#ifndef CLK_CSI_SCLK
+#define CLK_CSI_SCLK CLK_CSI1_SCLK
+#endif
+
 / {
 	#address-cells = <1>;
 	#size-cells = <1>;
@@ -696,7 +704,7 @@
 			reg = <0x01cb4000 0x3000>;
 			interrupts = <GIC_SPI 84 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&ccu CLK_BUS_CSI>,
-				 <&ccu CLK_CSI1_SCLK>,
+				 <&ccu CLK_CSI_SCLK>,
 				 <&ccu CLK_DRAM_CSI>;
 			clock-names = "bus", "mod", "ram";
 			resets = <&ccu RST_BUS_CSI>;
