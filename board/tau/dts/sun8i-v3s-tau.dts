@@ -21,6 +21,47 @@
 		stdout-path = "serial0:115200n8";
 	};
 
+	imx219_clk: clock-imx219 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <24000000>;
+	};
+
+	imx219_power: regulator-imx219-power {
+		compatible = "regulator-fixed";
+		regulator-name = "imx219-module-enable";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		vin-supply = <&reg_vcc3v3>;
+		gpio = <&pio 5 6 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <10000>;
+	};
+
+	imx219_vana: regulator-imx219-vana {
+		compatible = "regulator-fixed";
+		regulator-name = "imx219-vana";
+		regulator-min-microvolt = <2800000>;
+		regulator-max-microvolt = <2800000>;
+		vin-supply = <&imx219_power>;
+	};
+
+	imx219_vdig: regulator-imx219-vdig {
+		compatible = "regulator-fixed";
+		regulator-name = "imx219-vdig";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		vin-supply = <&imx219_power>;
+	};
+
+	imx219_vddl: regulator-imx219-vddl {
+		compatible = "regulator-fixed";
+		regulator-name = "imx219-vddl";
+		regulator-min-microvolt = <1200000>;
+		regulator-max-microvolt = <1200000>;
+		vin-supply = <&imx219_power>;
+	};
+
 	leds {
 		compatible = "gpio-leds";
 		status = "okay";
@@ -94,11 +135,30 @@
 	};
 };
 
-// OV5640
+&csi0 {
+	status = "okay";
+};
+
+&dphy {
+	status = "okay";
+};
+
+&mipi_csi2 {
+	status = "okay";
+};
+
+&mipi_csi2_in {
+	mipi_csi2_in_imx219: endpoint {
+		data-lanes = <1 2>;
+		remote-endpoint = <&imx219_out>;
+	};
+};
+
+// OV5640 parallel path is disabled during the IMX219 trial.
 &csi1 {
 	pinctrl-names = "default";
 	pinctrl-0 = <&csi1_8bit_pins>;
-	status = "okay";
+	status = "disabled";
 
 	port {
 		#address-cells = <1>;
@@ -120,6 +180,24 @@
 	pinctrl-names = "default";
 	status = "okay";
 
+	imx219: camera@10 {
+		compatible = "sony,imx219";
+		reg = <0x10>;
+		clocks = <&imx219_clk>;
+		VANA-supply = <&imx219_vana>;
+		VDIG-supply = <&imx219_vdig>;
+		VDDL-supply = <&imx219_vddl>;
+
+		port {
+			imx219_out: endpoint {
+				data-lanes = <1 2>;
+				clock-noncontinuous;
+				link-frequencies = /bits/ 64 <456000000>;
+				remote-endpoint = <&mipi_csi2_in_imx219>;
+			};
+		};
+	};
+
 	ov5640: camera@3c {
 		compatible = "ovti,ov5640";
 		reg = <0x3c>;
@@ -133,6 +211,7 @@
 		DVDD-supply = <&reg_vcc1v8>;
 		reset-gpios = <&pio 4 23 GPIO_ACTIVE_LOW>;			// PE23
 		powerdown-gpios = <&pio 4 24 GPIO_ACTIVE_HIGH>;		// PE24
+		status = "disabled";
 
 		port {
 			ov5640_ep: endpoint {
