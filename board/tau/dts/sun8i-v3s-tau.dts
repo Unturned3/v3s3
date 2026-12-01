@@ -143,6 +143,10 @@
 	status = "okay";
 };
 
+&isp {
+	status = "okay";
+};
+
 &mipi_csi2 {
 	status = "okay";
 };
