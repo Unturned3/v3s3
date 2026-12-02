@@ -56,6 +56,9 @@ make all
 sudo dd if=output/images/sdcard.img of=/dev/sdX bs=4M
 ```
 
+For Tau, use `tau_defconfig`. See the [Tau camera notes](board/tau/camera.md)
+for the tested Buildroot release, IMX219 capture commands, and ISP limits.
+
 ## H264 Encoding Demo
 
 Enable the "CedarVE H.264 encoding demo" option in the `make nconfig` customizations step (located in the `External options` sub-menu), and proceed with the build process.

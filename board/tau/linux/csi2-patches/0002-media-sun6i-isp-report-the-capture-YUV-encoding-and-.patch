@@ -1,0 +1,28 @@
+From 539b15987530ad1183f73c9c6d4794ef147bfae7 Mon Sep 17 00:00:00 2001
+From: Richard Hu <richardyusen@gmail.com>
+Date: Tue, 1 Dec 2026 07:05:48 +0000
+Subject: [PATCH 2/2] media: sun6i-isp: report the capture YUV encoding and
+ range
+
+IMX219 color bars captured on the V3s have BT.601 chroma and span luma
+codes 1 to 254. Report the encoding and full-range quantization for both
+NV12 and NV21 so applications can interpret the samples correctly.
+---
+ drivers/staging/media/sunxi/sun6i-isp/sun6i_isp_capture.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp_capture.c b/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp_capture.c
+index e7b99ce..3949dd7 100644
+--- a/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp_capture.c
++++ b/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp_capture.c
+@@ -414,8 +414,8 @@ static void sun6i_isp_capture_format_prepare(struct v4l2_format *format)
+ 	pix_format->field = V4L2_FIELD_NONE;
+ 
+ 	pix_format->colorspace = V4L2_COLORSPACE_RAW;
+-	pix_format->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+-	pix_format->quantization = V4L2_QUANTIZATION_DEFAULT;
++	pix_format->ycbcr_enc = V4L2_YCBCR_ENC_601;
++	pix_format->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+ 	pix_format->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+ }
+ 

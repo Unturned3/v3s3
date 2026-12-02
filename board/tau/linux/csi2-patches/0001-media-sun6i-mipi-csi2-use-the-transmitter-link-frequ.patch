@@ -1,0 +1,107 @@
+From 41c28f17a22652e4f03917e73271091b4e9377cf Mon Sep 17 00:00:00 2001
+From: Richard Hu <richardyusen@gmail.com>
+Date: Tue, 1 Dec 2026 07:05:48 +0000
+Subject: [PATCH 1/2] media: sun6i-mipi-csi2: use the transmitter link
+ frequency
+
+The pixel-array rate does not necessarily describe the CSI-2 bus. The
+IMX219 changes its pixel rate for binned modes and keeps the same link
+frequency. Use the transmitter link frequency to configure the D-PHY,
+with the pixel-rate fallback in v4l2_get_link_freq() for older sensors.
+---
+ .../sunxi/sun6i-mipi-csi2/sun6i_mipi_csi2.c   | 57 ++++++++-----------
+ 1 file changed, 23 insertions(+), 34 deletions(-)
+
+diff --git a/drivers/media/platform/sunxi/sun6i-mipi-csi2/sun6i_mipi_csi2.c b/drivers/media/platform/sunxi/sun6i-mipi-csi2/sun6i_mipi_csi2.c
+index b06cb73..dbb0d71 100644
+--- a/drivers/media/platform/sunxi/sun6i-mipi-csi2/sun6i_mipi_csi2.c
++++ b/drivers/media/platform/sunxi/sun6i-mipi-csi2/sun6i_mipi_csi2.c
+@@ -13,7 +13,7 @@
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
+ #include <media/mipi-csi2.h>
+-#include <media/v4l2-ctrls.h>
++#include <media/v4l2-common.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-fwnode.h>
+ 
+@@ -177,10 +177,10 @@ static int sun6i_mipi_csi2_s_stream(struct v4l2_subdev *subdev, int on)
+ 	const struct sun6i_mipi_csi2_format *format;
+ 	struct phy *dphy = csi2_dev->dphy;
+ 	struct device *dev = csi2_dev->dev;
+-	struct v4l2_ctrl *ctrl;
++	struct media_pad *source_pad;
+ 	unsigned int lanes_count =
+ 		csi2_dev->bridge.endpoint.bus.mipi_csi2.num_data_lanes;
+-	unsigned long pixel_rate;
++	s64 link_freq;
+ 	int ret;
+ 
+ 	if (!source_subdev)
+@@ -198,22 +198,6 @@ static int sun6i_mipi_csi2_s_stream(struct v4l2_subdev *subdev, int on)
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	/* Sensor Pixel Rate */
+-
+-	ctrl = v4l2_ctrl_find(source_subdev->ctrl_handler, V4L2_CID_PIXEL_RATE);
+-	if (!ctrl) {
+-		dev_err(dev, "missing sensor pixel rate\n");
+-		ret = -ENODEV;
+-		goto error_pm;
+-	}
+-
+-	pixel_rate = (unsigned long)v4l2_ctrl_g_ctrl_int64(ctrl);
+-	if (!pixel_rate) {
+-		dev_err(dev, "missing (zero) sensor pixel rate\n");
+-		ret = -ENODEV;
+-		goto error_pm;
+-	}
+-
+ 	/* D-PHY */
+ 
+ 	if (!lanes_count) {
+@@ -228,23 +212,28 @@ static int sun6i_mipi_csi2_s_stream(struct v4l2_subdev *subdev, int on)
+ 		goto error_pm;
+ 	}
+ 
+-	phy_mipi_dphy_get_default_config(pixel_rate, format->bpp, lanes_count,
+-					 dphy_cfg);
++	source_pad = media_pad_remote_pad_unique(
++		&subdev->entity.pads[SUN6I_MIPI_CSI2_PAD_SINK]);
++	if (IS_ERR(source_pad)) {
++		ret = PTR_ERR(source_pad);
++		goto error_pm;
++	}
+ 
+-	/*
+-	 * Note that our hardware is using DDR, which is not taken in account by
+-	 * phy_mipi_dphy_get_default_config when calculating hs_clk_rate from
+-	 * the pixel rate, lanes count and bpp.
+-	 *
+-	 * The resulting clock rate is basically the symbol rate over the whole
+-	 * link. The actual clock rate is calculated with division by two since
+-	 * DDR samples both on rising and falling edges.
+-	 */
++	link_freq = v4l2_get_link_freq(source_pad, format->bpp, 2 * lanes_count);
++	if (link_freq < 0) {
++		ret = link_freq;
++		dev_err(dev, "failed to determine sensor link frequency: %d\n", ret);
++		goto error_pm;
++	}
++
++	/* Each DDR clock cycle carries two high-speed bits per lane. */
++	ret = phy_mipi_dphy_get_default_config_for_hsclk(2ULL * link_freq,
++						       lanes_count, dphy_cfg);
++	if (ret)
++		goto error_pm;
+ 
+-	dev_dbg(dev, "A31 MIPI CSI-2 config:\n");
+-	dev_dbg(dev, "%ld pixels/s, %u bits/pixel, %u lanes, %lu Hz clock\n",
+-		pixel_rate, format->bpp, lanes_count,
+-		dphy_cfg->hs_clk_rate / 2);
++	dev_dbg(dev, "A31 MIPI CSI-2: %u bits/pixel, %u lanes, %lld Hz clock\n",
++		format->bpp, lanes_count, link_freq);
+ 
+ 	ret = phy_reset(dphy);
+ 	if (ret) {
