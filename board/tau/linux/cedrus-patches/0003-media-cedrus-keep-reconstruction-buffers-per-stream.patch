@@ -1,0 +1,406 @@
+From 0859af60ff92ce76eb3589fc683718e5cadb4fbb Mon Sep 17 00:00:00 2001
+From: Tau <tau@localhost>
+Date: Thu, 3 Dec 2026 01:48:32 +0000
+Subject: [PATCH] media: cedrus: keep encoder reconstruction buffers per stream
+
+The H.264 engine reads only the previous reconstruction. Alternate two
+sets of reconstruction and subpixel buffers regardless of the number of
+OUTPUT slots and even if the application requeues the same slot.
+
+Allocate the buffers when starting the coded queue and free them on
+STREAMOFF and partial setup failure. Return pending buffers on STREAMOFF
+for each queue. After a failed job, resume with a fresh IDR and headers.
+---
+ .../media/sunxi/cedrus/cedrus_context.c       |   5 +-
+ .../media/sunxi/cedrus/cedrus_enc_h264.c      | 216 +++++++-----------
+ .../media/sunxi/cedrus/cedrus_enc_h264.h      |  28 +--
+ 3 files changed, 92 insertions(+), 157 deletions(-)
+
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_context.c b/drivers/staging/media/sunxi/cedrus/cedrus_context.c
+index 8fade39..b2ec81f 100755
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_context.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_context.c
+@@ -593,6 +593,9 @@ static void cedrus_context_stop_streaming(struct vb2_queue *queue)
+ 	if (WARN_ON(!engine))
+ 		return;
+ 
++	/* Return queued buffers from both queues on their respective STREAMOFF. */
++	cedrus_context_queue_cleanup(queue, true);
++
+ 	/* Only stop the engine from the coded queue. */
+ 	if (format_type != CEDRUS_FORMAT_TYPE_CODED)
+ 		return;
+@@ -609,8 +612,6 @@ static void cedrus_context_stop_streaming(struct vb2_queue *queue)
+ 		ctx->engine_ctx = NULL;
+ 	}
+ 
+-	cedrus_context_queue_cleanup(queue, true);
+-
+ 	pm_runtime_put(dev);
+ }
+ 
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+index e93ce75..c55d8b0 100755
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+@@ -449,55 +449,95 @@ static int cedrus_enc_h264_ctrl_prepare(struct cedrus_context *cedrus_ctx,
+ 
+ /* Context */
+ 
++static void cedrus_enc_h264_cleanup(struct cedrus_context *cedrus_ctx)
++{
++	struct device *dev = cedrus_ctx->proc->dev->dev;
++	struct cedrus_enc_h264_context *h264_ctx = cedrus_ctx->engine_ctx;
++	unsigned int i;
++
++	for (i = 0; i < ARRAY_SIZE(h264_ctx->buffers); i++) {
++		struct cedrus_enc_h264_buffer *buffer = &h264_ctx->buffers[i];
++
++		if (buffer->rec)
++			dma_free_attrs(dev, h264_ctx->rec_size, buffer->rec,
++				       buffer->rec_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++		if (buffer->subpix)
++			dma_free_attrs(dev, h264_ctx->subpix_size, buffer->subpix,
++				       buffer->subpix_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++	}
++
++	dma_free_attrs(dev, h264_ctx->mb_info_size, h264_ctx->mb_info,
++		       h264_ctx->mb_info_dma, DMA_ATTR_NO_KERNEL_MAPPING);
++}
++
+ static int cedrus_enc_h264_setup(struct cedrus_context *cedrus_ctx)
+ {
+ 	struct device *dev = cedrus_ctx->proc->dev->dev;
+ 	struct v4l2_ctrl_handler *ctrl_handler = &cedrus_ctx->v4l2.ctrl_handler;
+ 	struct cedrus_enc_h264_context *h264_ctx = cedrus_ctx->engine_ctx;
+-	struct cedrus_enc_h264_state *state = &h264_ctx->state;
+ 	struct v4l2_pix_format *pix_format =
+ 		&cedrus_ctx->v4l2.format_picture.fmt.pix;
+-	unsigned int id;
++	unsigned int width_mbs = DIV_ROUND_UP(pix_format->width, 16);
++	unsigned int height_mbs = DIV_ROUND_UP(pix_format->height, 16);
++	unsigned int subpix_width, subpix_height, rec_chroma_size;
++	unsigned int i;
+ 	int ret;
+ 
+-	h264_ctx->width_mbs = DIV_ROUND_UP(pix_format->width, 16);
+-	h264_ctx->height_mbs = DIV_ROUND_UP(pix_format->height, 16);
++	h264_ctx->width_mbs = width_mbs;
++	h264_ctx->height_mbs = height_mbs;
+ 
+-	/* Macroblock Information Buffer */
+-
+-	h264_ctx->mb_info_size = DIV_ROUND_UP(h264_ctx->width_mbs, 32) * SZ_4K;
++	h264_ctx->mb_info_size = DIV_ROUND_UP(width_mbs, 32) * SZ_4K;
+ 	h264_ctx->mb_info = dma_alloc_attrs(dev, h264_ctx->mb_info_size,
+ 					    &h264_ctx->mb_info_dma, GFP_KERNEL,
+ 					    DMA_ATTR_NO_KERNEL_MAPPING);
+ 	if (!h264_ctx->mb_info)
+ 		return -ENOMEM;
+ 
+-	/* State */
+-
+-	state->step = CEDRUS_ENC_H264_STEP_START;
+-	state->gop_index = 0;
+-	state->frame_num = 0;
+-	state->pic_order_cnt_lsb = 0;
++	subpix_width = ALIGN_DOWN((width_mbs + 47) * 2 / 3, 32) +
++		       ALIGN(width_mbs, 32) * 2;
++	subpix_height = (height_mbs * 16 + 72) / 8;
++	h264_ctx->subpix_size = subpix_width * subpix_height;
+ 
+-	h264_ctx->subpix_last_dma = 0;
++	h264_ctx->rec_luma_size = ALIGN(width_mbs, 2) * 16 *
++				 ALIGN(height_mbs + 1, 4) * 16;
++	rec_chroma_size = ALIGN(width_mbs, 2) * 16 *
++			  ALIGN(DIV_ROUND_UP(height_mbs, 2), 4) * 16;
++	h264_ctx->rec_size = ALIGN(h264_ctx->rec_luma_size + rec_chroma_size,
++				   SZ_4K);
+ 
+-	/* Bitstream Parameters */
++	/*
++	 * Every P-frame references the previous reconstruction. Alternate two
++	 * DMA buffers so its destination is separate even if userspace reuses
++	 * the same input slot.
++	 */
++	ret = -ENOMEM;
++	for (i = 0; i < ARRAY_SIZE(h264_ctx->buffers); i++) {
++		struct cedrus_enc_h264_buffer *buffer = &h264_ctx->buffers[i];
++
++		buffer->subpix = dma_alloc_attrs(dev, h264_ctx->subpix_size,
++						 &buffer->subpix_dma, GFP_KERNEL,
++						 DMA_ATTR_NO_KERNEL_MAPPING);
++		if (!buffer->subpix)
++			goto error_dma;
++
++		buffer->rec = dma_alloc_attrs(dev, h264_ctx->rec_size,
++					      &buffer->rec_dma, GFP_KERNEL,
++					      DMA_ATTR_NO_KERNEL_MAPPING);
++		if (!buffer->rec)
++			goto error_dma;
++	}
+ 
++	h264_ctx->state.step = CEDRUS_ENC_H264_STEP_START;
+ 	h264_ctx->log2_max_frame_num = 8;
+-	h264_ctx->pic_order_cnt_type = 0;
+ 	h264_ctx->log2_max_pic_order_cnt_lsb = 8;
+ 
+-	/* Grab entropy mode control for later use. */
+-
+-	id = V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE;
+-	h264_ctx->entropy_mode_ctrl = v4l2_ctrl_find(ctrl_handler, id);
++	h264_ctx->entropy_mode_ctrl =
++		v4l2_ctrl_find(ctrl_handler, V4L2_CID_MPEG_VIDEO_H264_ENTROPY_MODE);
+ 	if (!h264_ctx->entropy_mode_ctrl) {
+ 		ret = -ENODEV;
+ 		goto error_dma;
+ 	}
+ 
+-	/* Apply initial control values. */
+-
+ 	ret = v4l2_ctrl_handler_setup(ctrl_handler);
+ 	if (ret)
+ 		goto error_dma;
+@@ -505,95 +545,10 @@ static int cedrus_enc_h264_setup(struct cedrus_context *cedrus_ctx)
+ 	return 0;
+ 
+ error_dma:
+-	dma_free_attrs(dev, h264_ctx->mb_info_size, h264_ctx->mb_info,
+-		       h264_ctx->mb_info_dma, DMA_ATTR_NO_KERNEL_MAPPING);
+-
++	cedrus_enc_h264_cleanup(cedrus_ctx);
+ 	return ret;
+ }
+ 
+-static void cedrus_enc_h264_cleanup(struct cedrus_context *cedrus_ctx)
+-{
+-	struct device *dev = cedrus_ctx->proc->dev->dev;
+-	struct cedrus_enc_h264_context *h264_ctx = cedrus_ctx->engine_ctx;
+-
+-	dma_free_attrs(dev, h264_ctx->mb_info_size, h264_ctx->mb_info,
+-		       h264_ctx->mb_info_dma, DMA_ATTR_NO_KERNEL_MAPPING);
+-}
+-
+-/* Buffer */
+-
+-static int cedrus_enc_h264_buffer_setup(struct cedrus_context *cedrus_ctx,
+-					struct cedrus_buffer *cedrus_buffer)
+-{
+-	struct device *dev = cedrus_ctx->proc->dev->dev;
+-	struct cedrus_enc_h264_buffer *h264_buffer =
+-		cedrus_buffer->engine_buffer;
+-	struct v4l2_pix_format *pix_format =
+-		&cedrus_ctx->v4l2.format_picture.fmt.pix;
+-	unsigned int width_mbs, height_mbs;
+-	unsigned int subpix_size_width, subpix_size_height;
+-	int ret;
+-
+-	width_mbs = DIV_ROUND_UP(pix_format->width, 16);
+-	height_mbs = DIV_ROUND_UP(pix_format->height, 16);
+-
+-	/* Sub-pixel Buffer */
+-
+-	subpix_size_width = ALIGN_DOWN((width_mbs + 47) * 2 / 3, 32) +
+-			    ALIGN(width_mbs, 32) * 2;
+-	subpix_size_height = (height_mbs * 16 + 72) / 8;
+-
+-	h264_buffer->subpix_size = subpix_size_width * subpix_size_height;
+-
+-	h264_buffer->subpix = dma_alloc_attrs(dev, h264_buffer->subpix_size,
+-					      &h264_buffer->subpix_dma,
+-					      GFP_KERNEL,
+-					      DMA_ATTR_NO_KERNEL_MAPPING);
+-	if (!h264_buffer->subpix)
+-		return -ENOMEM;
+-
+-	/* Reconstruction Buffer */
+-
+-	h264_buffer->rec_luma_size = ALIGN(width_mbs, 2) * 16 *
+-				     ALIGN(height_mbs + 1, 4) * 16;
+-	h264_buffer->rec_chroma_size = ALIGN(width_mbs, 2) * 16 *
+-				       ALIGN(DIV_ROUND_UP(height_mbs, 2), 4) *
+-				       16;
+-
+-	h264_buffer->rec_size = ALIGN(h264_buffer->rec_luma_size +
+-				      h264_buffer->rec_chroma_size, SZ_4K);
+-
+-	h264_buffer->rec = dma_alloc_attrs(dev, h264_buffer->rec_size,
+-					   &h264_buffer->rec_dma, GFP_KERNEL,
+-					   DMA_ATTR_NO_KERNEL_MAPPING);
+-	if (!h264_buffer->rec) {
+-		ret = -ENOMEM;
+-		goto error_subpix;
+-	}
+-
+-	return 0;
+-
+-error_subpix:
+-	dma_free_attrs(dev, h264_buffer->subpix_size, h264_buffer->subpix,
+-		       h264_buffer->subpix_dma, DMA_ATTR_NO_KERNEL_MAPPING);
+-
+-	return ret;
+-}
+-
+-static void cedrus_enc_h264_buffer_cleanup(struct cedrus_context *ctx,
+-					   struct cedrus_buffer *cedrus_buffer)
+-{
+-	struct device *dev = ctx->proc->dev->dev;
+-	struct cedrus_enc_h264_buffer *h264_buffer =
+-		cedrus_buffer->engine_buffer;
+-
+-	dma_free_attrs(dev, h264_buffer->rec_size, h264_buffer->rec,
+-		       h264_buffer->rec_dma, DMA_ATTR_NO_KERNEL_MAPPING);
+-
+-	dma_free_attrs(dev, h264_buffer->subpix_size, h264_buffer->subpix,
+-		       h264_buffer->subpix_dma, DMA_ATTR_NO_KERNEL_MAPPING);
+-}
+-
+ /* Job */
+ 
+ static int cedrus_enc_h264_job_prepare(struct cedrus_context *cedrus_ctx)
+@@ -1108,11 +1063,11 @@ static int cedrus_enc_h264_job_configure(struct cedrus_context *cedrus_ctx)
+ 	struct cedrus_enc_h264_job *job = cedrus_ctx->engine_job;
+ 	struct cedrus_enc_h264_context *h264_ctx = cedrus_ctx->engine_ctx;
+ 	struct cedrus_enc_h264_buffer *h264_buffer =
+-		cedrus_job_engine_buffer(cedrus_ctx);
++		&h264_ctx->buffers[h264_ctx->buffer_index];
++	struct cedrus_enc_h264_buffer *reference = h264_buffer;
+ 	struct v4l2_pix_format *pix_format =
+ 		&cedrus_ctx->v4l2.format_picture.fmt.pix;
+ 	unsigned int stride_mbs_div_48;
+-	unsigned int luma_size;
+ 	unsigned int size;
+ 	dma_addr_t addr;
+ 	u32 value;
+@@ -1150,36 +1105,19 @@ static int cedrus_enc_h264_job_configure(struct cedrus_context *cedrus_ctx)
+ 
+ 	cedrus_write(dev, VE_ENC_AVC_REC_ADDR_Y_REG, h264_buffer->rec_dma);
+ 	cedrus_write(dev, VE_ENC_AVC_REC_ADDR_C_REG, h264_buffer->rec_dma +
+-		     h264_buffer->rec_luma_size);
++		     h264_ctx->rec_luma_size);
+ 
+-	if (job->frame_type == CEDRUS_ENC_H264_FRAME_TYPE_P) {
+-		addr = h264_ctx->rec_last_dma;
+-		luma_size = h264_ctx->rec_last_luma_size;
+-	} else {
+-		/* XXX: is this really needed? */
+-		addr = h264_buffer->rec_dma;
+-		luma_size = h264_buffer->rec_luma_size;
+-	}
++	if (job->frame_type == CEDRUS_ENC_H264_FRAME_TYPE_P)
++		reference = &h264_ctx->buffers[h264_ctx->buffer_index ^ 1];
+ 
+-	cedrus_write(dev, VE_ENC_AVC_REF0_ADDR_Y_REG, addr);
+-	cedrus_write(dev, VE_ENC_AVC_REF0_ADDR_C_REG, addr + luma_size);
+-
+-	h264_ctx->rec_last_dma = h264_buffer->rec_dma;
+-	h264_ctx->rec_last_luma_size = h264_buffer->rec_luma_size;
++	cedrus_write(dev, VE_ENC_AVC_REF0_ADDR_Y_REG, reference->rec_dma);
++	cedrus_write(dev, VE_ENC_AVC_REF0_ADDR_C_REG, reference->rec_dma +
++		     h264_ctx->rec_luma_size);
+ 
+ 	/* Configure subpixel buffers. */
+ 
+-	cedrus_write(dev, VE_ENC_AVC_SUBPIX_ADDR_NEW_REG,
+-		     h264_buffer->subpix_dma);
+-
+-	if (!h264_ctx->subpix_last_dma)
+-		h264_ctx->subpix_last_dma = h264_buffer->subpix_dma;
+-
+-	/* XXX: is this for the last reference or the last encoded frame? */
+-	cedrus_write(dev, VE_ENC_AVC_SUBPIX_ADDR_LAST_REG,
+-		     h264_ctx->subpix_last_dma);
+-
+-	h264_ctx->subpix_last_dma = h264_buffer->subpix_dma;
++	cedrus_write(dev, VE_ENC_AVC_SUBPIX_ADDR_NEW_REG, h264_buffer->subpix_dma);
++	cedrus_write(dev, VE_ENC_AVC_SUBPIX_ADDR_LAST_REG, reference->subpix_dma);
+ 
+ 	/* Configure deblocking filter buffer. */
+ 
+@@ -1279,13 +1217,17 @@ static void cedrus_enc_h264_job_finish(struct cedrus_context *ctx, int state)
+ 	struct vb2_v4l2_buffer *v4l2_buffer = ctx->job.buffer_coded;
+ 	struct vb2_buffer *vb2_buffer = &v4l2_buffer->vb2_buf;
+ 	struct cedrus_enc_h264_job *job = ctx->engine_job;
++	struct cedrus_enc_h264_context *h264_ctx = ctx->engine_ctx;
+ 	u32 length;
+ 
+ 	if (state != VB2_BUF_STATE_DONE) {
+ 		vb2_set_plane_payload(vb2_buffer, 0, 0);
++		h264_ctx->state.gop_index = 0;
++		h264_ctx->state.step = CEDRUS_ENC_H264_STEP_START;
+ 		return;
+ 	}
+ 
++	h264_ctx->buffer_index ^= 1;
+ 	length = cedrus_read(dev, VE_ENC_AVC_STM_BIT_LEN_REG);
+ 
+ 	WARN_ON(length % 8);
+@@ -1349,9 +1291,6 @@ static const struct cedrus_engine_ops cedrus_enc_h264_ops = {
+ 	.setup			= cedrus_enc_h264_setup,
+ 	.cleanup		= cedrus_enc_h264_cleanup,
+ 
+-	.buffer_setup		= cedrus_enc_h264_buffer_setup,
+-	.buffer_cleanup		= cedrus_enc_h264_buffer_cleanup,
+-
+ 	.job_prepare		= cedrus_enc_h264_job_prepare,
+ 	.job_configure		= cedrus_enc_h264_job_configure,
+ 	.job_trigger		= cedrus_enc_h264_job_trigger,
+@@ -1588,5 +1527,4 @@ const struct cedrus_engine cedrus_enc_h264 = {
+ 
+ 	.ctx_size		= sizeof(struct cedrus_enc_h264_context),
+ 	.job_size		= sizeof(struct cedrus_enc_h264_job),
+-	.buffer_size		= sizeof(struct cedrus_enc_h264_buffer),
+ };
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.h b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.h
+index 44b759a..879d949 100755
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.h
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.h
+@@ -75,6 +75,13 @@ struct cedrus_enc_h264_state {
+ 	unsigned int	qp_init;
+ };
+ 
++struct cedrus_enc_h264_buffer {
++	void		*rec;
++	dma_addr_t	rec_dma;
++	void		*subpix;
++	dma_addr_t	subpix_dma;
++};
++
+ struct cedrus_enc_h264_context {
+ 	struct cedrus_enc_h264_state	state;
+ 
+@@ -82,10 +89,11 @@ struct cedrus_enc_h264_context {
+ 	dma_addr_t			mb_info_dma;
+ 	unsigned int			mb_info_size;
+ 
+-	dma_addr_t			subpix_last_dma;
+-
+-	dma_addr_t			rec_last_dma;
+-	unsigned int			rec_last_luma_size;
++	struct cedrus_enc_h264_buffer	buffers[2];
++	unsigned int			buffer_index;
++	unsigned int			rec_size;
++	unsigned int			rec_luma_size;
++	unsigned int			subpix_size;
+ 
+ 	unsigned int			width_mbs;
+ 	unsigned int			height_mbs;
+@@ -118,18 +126,6 @@ struct cedrus_enc_h264_context {
+ 	struct v4l2_ctrl		*entropy_mode_ctrl;
+ };
+ 
+-struct cedrus_enc_h264_buffer {
+-	void		*rec;
+-	dma_addr_t	rec_dma;
+-	unsigned int	rec_size;
+-	unsigned int	rec_luma_size;
+-	unsigned int	rec_chroma_size;
+-
+-	void		*subpix;
+-	dma_addr_t	subpix_dma;
+-	unsigned int	subpix_size;
+-};
+-
+ extern const struct cedrus_engine cedrus_enc_h264;
+ 
+ static inline u8 cedrus_enc_h264_nalu_header(u8 type, u8 ref_idc)
