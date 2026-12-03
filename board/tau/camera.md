@@ -4,6 +4,7 @@ Tau's two-lane IMX219 on J9 feeds the V3s CSI-2 receiver and CSI0 bridge.
 CSI0 can write Bayer frames directly to memory or pass them to the
 hardware ISP. The ISP debayers the input, applies manual gains, offsets,
 and optional 2D noise filtering, and writes NV12 or NV21.
+[H.264 encoder bring-up](h264.md)
 
 ## Build
 
