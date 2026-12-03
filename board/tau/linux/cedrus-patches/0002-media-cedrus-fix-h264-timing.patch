@@ -1,0 +1,71 @@
+Subject: [PATCH] media: cedrus: fix H.264 frame interval signaling
+
+V4L2 timeperframe is expressed in seconds per frame. In the H.264 SPS,
+write the numerator as num_units_in_tick and twice the denominator as
+time_scale. Bootlin's standalone demo inverted the V4L2 fraction and
+masked the inversion in the driver. Omit timing info when time_scale
+would exceed its 32-bit syntax field.
+
+Keep two implementation-local functions static to fix the kernel's
+missing-prototype warnings.
+
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus.c b/drivers/staging/media/sunxi/cedrus/cedrus.c
+index 6f7ab0c00e64f14a90d034be2dc1d38c384e544f..80fada563404b36a4415fc2364427611851b8fa3 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus.c
+@@ -151,7 +151,7 @@ static void cedrus_v4l2_cleanup(struct cedrus_device *cedrus_dev)
+ 
+ /* Platform */
+ 
+-void cedrus_watchdog(struct work_struct *work)
++static void cedrus_watchdog(struct work_struct *work)
+ {
+ 	struct cedrus_device *cedrus_dev =
+ 		container_of(to_delayed_work(work), struct cedrus_device,
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+index e307e26e46ee4da4ad96decc5e16aeb2920699ae..e93ce7528af78a4db1ef0f691844e3cfa14fb638 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+@@ -867,17 +867,21 @@ static void cedrus_enc_h264_job_configure_sps(struct cedrus_context *cedrus_ctx)
+ 	cedrus_enc_h264_coded_bit(dev, 0);
+ 
+ 	/* Syntax element: timing_info_present_flag. */
+-	cedrus_enc_h264_coded_bit(dev, 1);
++	if (timeperframe->denominator <= U32_MAX / 2) {
++		cedrus_enc_h264_coded_bit(dev, 1);
+ 
+-	/* Syntax element: num_units_in_tick. */
+-	cedrus_enc_h264_coded_u32(dev, timeperframe->denominator);
++		/* Syntax element: num_units_in_tick. */
++		cedrus_enc_h264_coded_u32(dev, timeperframe->numerator);
+ 
+-	/* A frame requires two ticks in H.264. */
+-	/* Syntax element: time_scale. */
+-	cedrus_enc_h264_coded_u32(dev, timeperframe->numerator * 2);
++		/* A frame requires two ticks in H.264. */
++		/* Syntax element: time_scale. */
++		cedrus_enc_h264_coded_u32(dev, timeperframe->denominator * 2);
+ 
+-	/* Syntax element: fixed_frame_rate_flag. */
+-	cedrus_enc_h264_coded_bit(dev, 1);
++		/* Syntax element: fixed_frame_rate_flag. */
++		cedrus_enc_h264_coded_bit(dev, 1);
++	} else {
++		cedrus_enc_h264_coded_bit(dev, 0);
++	}
+ 
+ 	/* Syntax element: nal_hrd_parameters_present_flag. */
+ 	cedrus_enc_h264_coded_bit(dev, 0);
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_proc.c b/drivers/staging/media/sunxi/cedrus/cedrus_proc.c
+index c7916af594de5afb4b5752b033dc28cfdf84dec8..15539b633d9e8a59026642a02f6f51d7cde8d7a3 100644
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_proc.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_proc.c
+@@ -917,7 +917,7 @@ error_video:
+ 	return ret;
+ }
+ 
+-void cedrus_proc_v4l2_cleanup(struct cedrus_proc *proc)
++static void cedrus_proc_v4l2_cleanup(struct cedrus_proc *proc)
+ {
+ 	struct cedrus_proc_v4l2 *v4l2 = &proc->v4l2;
+ 	struct video_device *video_dev = &v4l2->video_dev;
