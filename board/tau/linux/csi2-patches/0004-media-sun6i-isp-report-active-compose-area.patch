@@ -1,0 +1,72 @@
+From 321db2a07266b94d22a4f9278d707e53964f4110 Mon Sep 17 00:00:00 2001
+From: Tau <tau@localhost>
+Date: Thu, 3 Dec 2026 01:59:43 +0000
+Subject: [PATCH] media: sun6i-isp: report only rows written by the ISP
+
+Return the active area for COMPOSE_PADDED. The ISP leaves the buffer
+rows beyond that area untouched. Adjust unsupported compose rectangles
+within the hardware constraints and honor the requested rounding flags.
+---
+ .../media/sunxi/sun6i-isp/sun6i_isp_capture.c | 22 ++++++++++++++-----
+ 1 file changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp_capture.c b/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp_capture.c
+index 6c70254..ecb4b7d 100755
+--- a/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp_capture.c
++++ b/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp_capture.c
+@@ -8,6 +8,7 @@
+ #include <media/v4l2-event.h>
+ #include <media/v4l2-ioctl.h>
+ #include <media/v4l2-mc.h>
++#include <media/v4l2-rect.h>
+ #include <media/videobuf2-dma-contig.h>
+ #include <media/videobuf2-v4l2.h>
+ 
+@@ -492,11 +493,11 @@ static int sun6i_isp_capture_g_selection(struct file *file, void *priv,
+ 
+ 	switch (selection->target) {
+ 	case V4L2_SEL_TGT_COMPOSE:
++	case V4L2_SEL_TGT_COMPOSE_PADDED:
+ 		selection->r.height = capture->compose_height;
+ 		break;
+ 	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
+ 	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
+-	case V4L2_SEL_TGT_COMPOSE_PADDED:
+ 		selection->r.height = pix->height;
+ 		break;
+ 	default:
+@@ -516,7 +517,7 @@ static int sun6i_isp_capture_s_selection(struct file *file, void *priv,
+ 	struct sun6i_isp_device *isp_dev = video_drvdata(file);
+ 	struct sun6i_isp_capture *capture = &isp_dev->capture;
+ 	const struct v4l2_pix_format *pix = &capture->format.fmt.pix;
+-	const struct v4l2_rect *rect = &selection->r;
++	struct v4l2_rect rect = { .width = pix->width };
+ 
+ 	if (selection->type != V4L2_BUF_TYPE_VIDEO_CAPTURE ||
+ 	    selection->target != V4L2_SEL_TGT_COMPOSE)
+@@ -530,12 +531,21 @@ static int sun6i_isp_capture_s_selection(struct file *file, void *priv,
+ 	 * plane. The buffer format determines the stride and plane offsets;
+ 	 * compose controls how many lines the ISP writes.
+ 	 */
+-	if (rect->left || rect->top || rect->width != pix->width ||
+-	    rect->height < SUN6I_ISP_CAPTURE_HEIGHT_MIN ||
+-	    rect->height > pix->height || (rect->height & 1))
++	rect.height = clamp(selection->r.height, (u32)SUN6I_ISP_CAPTURE_HEIGHT_MIN,
++			    pix->height);
++	if (selection->flags & V4L2_SEL_FLAG_GE)
++		rect.height = ALIGN(rect.height, 2);
++	else
++		rect.height = ALIGN_DOWN(rect.height, 2);
++
++	if ((selection->flags & V4L2_SEL_FLAG_GE &&
++	     !v4l2_rect_enclosed(&selection->r, &rect)) ||
++	    (selection->flags & V4L2_SEL_FLAG_LE &&
++	     !v4l2_rect_enclosed(&rect, &selection->r)))
+ 		return -ERANGE;
+ 
+-	capture->compose_height = rect->height;
++	capture->compose_height = rect.height;
++	selection->r = rect;
+ 
+ 	return 0;
+ }

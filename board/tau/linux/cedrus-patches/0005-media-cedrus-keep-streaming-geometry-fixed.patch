@@ -1,0 +1,30 @@
+From 859ead84546720fa33febe7f1c39ba543405ffec Mon Sep 17 00:00:00 2001
+From: Tau <tau@localhost>
+Date: Thu, 3 Dec 2026 01:59:14 +0000
+Subject: [PATCH] media: cedrus: keep encoder geometry fixed during coded
+ streaming
+
+The coded queue owns the reconstruction buffers and macroblock geometry.
+Prevent an OUTPUT S_FMT from changing dimensions when the CAPTURE queue
+is already active, even if there are no allocated OUTPUT buffers.
+---
+ drivers/staging/media/sunxi/cedrus/cedrus_proc.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_proc.c b/drivers/staging/media/sunxi/cedrus/cedrus_proc.c
+index 15539b6..b3911d8 100755
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_proc.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_proc.c
+@@ -383,6 +383,12 @@ static int cedrus_proc_s_fmt(struct file *file, void *private,
+ 	if (!dynamic && busy)
+ 		return -EINVAL;
+ 
++	/* The encoder's reconstruction buffers are sized at coded STREAMON. */
++	if (ctx->proc->role == CEDRUS_ROLE_ENCODER &&
++	    format_type == CEDRUS_FORMAT_TYPE_PICTURE &&
++	    cedrus_context_queue_streaming_check(ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE))
++		return -EBUSY;
++
+ 	/* Prepare format. */
+ 	if (format_type == CEDRUS_FORMAT_TYPE_CODED)
+ 		ret = cedrus_proc_format_coded_prepare(ctx, format);
