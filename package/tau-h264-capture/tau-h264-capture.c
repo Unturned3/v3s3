@@ -15,7 +15,6 @@
 #include <unistd.h>
 
 #define CAMERA_BUFFERS 3
-#define CODED_BUFFERS 1
 #define CODED_SIZE (2 * 1024 * 1024)
 #define FPS 30
 #define WARMUP_FRAMES 2
@@ -168,8 +167,10 @@ static void encoder_controls(int fd, unsigned int height)
 		{ .id = V4L2_CID_MPEG_VIDEO_H264_LEVEL,
 		  .value = height == 1080 ? V4L2_MPEG_VIDEO_H264_LEVEL_4_0
 					  : V4L2_MPEG_VIDEO_H264_LEVEL_3_1 },
-		{ .id = V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP, .value = 22 },
-		{ .id = V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP, .value = 24 },
+		{ .id = V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP,
+		  .value = height == 1080 ? 30 : 22 },
+		{ .id = V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP,
+		  .value = height == 1080 ? 32 : 24 },
 		{ .id = V4L2_CID_MPEG_VIDEO_GOP_SIZE, .value = FPS },
 		{ .id = V4L2_CID_MPEG_VIDEO_GOP_CLOSURE, .value = 1 },
 		{ .id = V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, .value = 1 },
@@ -221,7 +222,7 @@ int main(int argc, char **argv)
 	const enum v4l2_buf_type output = V4L2_BUF_TYPE_VIDEO_OUTPUT;
 	unsigned int width, height, padded_height, frames;
 	struct v4l2_pix_format isp_format, raw_format;
-	struct mapping coded[CODED_BUFFERS];
+	struct mapping coded;
 	int exported[CAMERA_BUFFERS];
 	int64_t first_timestamp = 0, last_timestamp = 0;
 	uint64_t gaps = 0;
@@ -272,12 +273,10 @@ int main(int argc, char **argv)
 
 	/* Allocate the encoder's large DMA buffers before the ISP queue. */
 	request_buffers(encoder, output, V4L2_MEMORY_DMABUF, CAMERA_BUFFERS, "Cedrus DMA-BUF slots");
-	request_buffers(encoder, capture, V4L2_MEMORY_MMAP, CODED_BUFFERS, "Cedrus bitstream buffers");
+	request_buffers(encoder, capture, V4L2_MEMORY_MMAP, 1, "Cedrus bitstream buffer");
 
-	for (unsigned int i = 0; i < CODED_BUFFERS; i++) {
-		coded[i] = map_buffer(encoder, capture, i);
-		queue_capture(encoder, i);
-	}
+	coded = map_buffer(encoder, capture, 0);
+	queue_capture(encoder, 0);
 	stream(encoder, output, true, "Cedrus raw STREAMON");
 	stream(encoder, capture, true, "Cedrus coded STREAMON");
 
@@ -319,10 +318,9 @@ int main(int argc, char **argv)
 			fail("Cedrus returned an unexpected input slot.");
 		queue_capture(isp, camera.index);
 
-		if (packet.index >= CODED_BUFFERS || !packet.bytesused ||
-		    packet.bytesused > coded[packet.index].length)
+		if (packet.index || !packet.bytesused || packet.bytesused > coded.length)
 			fail("Cedrus returned an invalid H.264 payload.");
-		if (fwrite(coded[packet.index].data, 1, packet.bytesused, file) != packet.bytesused)
+		if (fwrite(coded.data, 1, packet.bytesused, file) != packet.bytesused)
 			check(-1, "write H.264 output");
 		queue_capture(encoder, packet.index);
 	}
