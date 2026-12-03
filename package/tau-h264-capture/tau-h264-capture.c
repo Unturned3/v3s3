@@ -13,6 +13,7 @@
 #include <sysexits.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <time.h>
 #include <unistd.h>
 
 #define DEFAULT_CAMERA_BUFFERS 3
@@ -20,10 +21,35 @@
 #define CODED_SIZE (2 * 1024 * 1024)
 #define FPS 30
 #define WARMUP_FRAMES 2
+#define TIMING_HISTORY 4
+#define TIMING_GAPS 16
 
 struct mapping {
 	void *data;
 	size_t length;
+};
+
+struct frame_timing {
+	uint32_t sequence;
+	int64_t capture_us;
+	int64_t dequeued_us;
+	int64_t submitted_us;
+	int64_t encoded_us;
+	int64_t requeued_us;
+	int64_t written_us;
+};
+
+struct gap_timing {
+	uint32_t previous, sequence;
+	int64_t dequeued_us;
+	unsigned int count;
+	struct frame_timing frames[TIMING_HISTORY];
+};
+
+struct capture_timing {
+	unsigned int frame_count, gap_count;
+	struct frame_timing frames[TIMING_HISTORY];
+	struct gap_timing gaps[TIMING_GAPS];
 };
 
 static void fail(const char *message)
@@ -241,6 +267,60 @@ static int64_t timestamp_us(struct timeval timestamp)
 	return (int64_t)timestamp.tv_sec * 1000000 + timestamp.tv_usec;
 }
 
+static int64_t monotonic_us(void)
+{
+	struct timespec timestamp;
+
+	check(clock_gettime(CLOCK_MONOTONIC, &timestamp), "clock_gettime");
+	return (int64_t)timestamp.tv_sec * 1000000 + timestamp.tv_nsec / 1000;
+}
+
+static void save_gap_timing(struct capture_timing *timing, uint32_t previous,
+			    uint32_t sequence, int64_t dequeued_us)
+{
+	unsigned int index = timing->gap_count++;
+	struct gap_timing *gap;
+	unsigned int start;
+
+	if (index >= TIMING_GAPS)
+		return;
+
+	gap = &timing->gaps[index];
+	gap->previous = previous;
+	gap->sequence = sequence;
+	gap->dequeued_us = dequeued_us;
+	gap->count = timing->frame_count < TIMING_HISTORY ? timing->frame_count : TIMING_HISTORY;
+	start = timing->frame_count - gap->count;
+	for (unsigned int i = 0; i < gap->count; i++)
+		gap->frames[i] = timing->frames[(start + i) % TIMING_HISTORY];
+}
+
+static void report_gap_timing(const struct capture_timing *timing)
+{
+	unsigned int stored = timing->gap_count < TIMING_GAPS ? timing->gap_count : TIMING_GAPS;
+
+	fprintf(stderr, "Capture timing: discontinuities=%u histories=%u\n",
+		timing->gap_count, stored);
+	for (unsigned int i = 0; i < stored; i++) {
+		const struct gap_timing *gap = &timing->gaps[i];
+
+		fprintf(stderr, "Capture timing gap: previous=%" PRIu32 " current=%" PRIu32
+			" dequeued_us=%" PRId64 "\n", gap->previous, gap->sequence,
+			gap->dequeued_us);
+		for (unsigned int j = 0; j < gap->count; j++) {
+			const struct frame_timing *frame = &gap->frames[j];
+
+			fprintf(stderr, "Capture timing frame: seq=%" PRIu32
+				" capture_us=%" PRId64 " dequeued_us=%" PRId64
+				" submitted_us=%" PRId64 " encoded_us=%" PRId64
+				" requeued_us=%" PRId64 " written_us=%" PRId64 "\n",
+				frame->sequence, frame->capture_us, frame->dequeued_us,
+				frame->submitted_us, frame->encoded_us, frame->requeued_us,
+				frame->written_us);
+		}
+	}
+}
+
 int main(int argc, char **argv)
 {
 	const enum v4l2_buf_type capture = V4L2_BUF_TYPE_VIDEO_CAPTURE;
@@ -250,11 +330,13 @@ int main(int argc, char **argv)
 	unsigned int isp_allocated;
 	struct v4l2_pix_format isp_format, raw_format;
 	struct mapping coded;
+	struct capture_timing *timing = NULL;
 	int exported[MAX_CAMERA_BUFFERS];
 	int64_t first_timestamp = 0, last_timestamp = 0;
 	uint64_t gaps = 0;
 	uint32_t last_sequence = 0;
 	const char *buffer_option;
+	const char *timing_option;
 	unsigned long count;
 	char *end;
 	int isp, encoder;
@@ -288,6 +370,12 @@ int main(int argc, char **argv)
 		fail("Invalid frame count.");
 	frames = count;
 	padded_height = (height + 15) & ~15U;
+	timing_option = getenv("TAU_CAPTURE_TIMING");
+	if (timing_option && !strcmp(timing_option, "1")) {
+		timing = calloc(1, sizeof(*timing));
+		if (!timing)
+			check(-1, "allocate capture timing");
+	}
 
 	file = fopen(argv[6], "wb");
 	if (!file)
@@ -332,6 +420,7 @@ int main(int argc, char **argv)
 	for (unsigned int i = 0; i < frames + WARMUP_FRAMES; i++) {
 		struct v4l2_buffer camera = dequeue(isp, capture, V4L2_MEMORY_MMAP,
 						    "ISP VIDIOC_DQBUF");
+		int64_t dequeued_us = timing ? monotonic_us() : 0;
 		struct v4l2_buffer raw = {
 			.type = output, .memory = V4L2_MEMORY_DMABUF,
 			.index = camera.index, .bytesused = camera.bytesused,
@@ -339,6 +428,7 @@ int main(int argc, char **argv)
 			.field = V4L2_FIELD_NONE,
 		};
 		struct v4l2_buffer packet;
+		struct frame_timing *frame_timing = NULL;
 		int64_t timestamp;
 
 		if (camera.index >= camera_buffers || camera.bytesused != isp_format.sizeimage)
@@ -353,6 +443,8 @@ int main(int argc, char **argv)
 		} else {
 			uint32_t step = camera.sequence - last_sequence;
 
+			if (timing && step != 1)
+				save_gap_timing(timing, last_sequence, camera.sequence, dequeued_us);
 			if (!step || step > INT32_MAX)
 				fprintf(stderr, "ISP sequence anomaly: previous=%" PRIu32
 					" current=%" PRIu32 " timestamp_us=%" PRId64 "\n",
@@ -371,18 +463,32 @@ int main(int argc, char **argv)
 		last_timestamp = timestamp;
 		last_sequence = camera.sequence;
 
+		if (timing) {
+			frame_timing = &timing->frames[timing->frame_count++ % TIMING_HISTORY];
+			frame_timing->sequence = camera.sequence;
+			frame_timing->capture_us = timestamp;
+			frame_timing->dequeued_us = dequeued_us;
+		}
 		raw.m.fd = exported[camera.index];
 		xioctl(encoder, VIDIOC_QBUF, &raw, "Cedrus raw VIDIOC_QBUF");
+		if (frame_timing)
+			frame_timing->submitted_us = monotonic_us();
 		packet = dequeue(encoder, capture, V4L2_MEMORY_MMAP, "Cedrus coded VIDIOC_DQBUF");
 		raw = dequeue(encoder, output, V4L2_MEMORY_DMABUF, "Cedrus raw VIDIOC_DQBUF");
+		if (frame_timing)
+			frame_timing->encoded_us = monotonic_us();
 		if (raw.index != camera.index)
 			fail("Cedrus returned an unexpected input slot.");
 		queue_capture(isp, camera.index);
+		if (frame_timing)
+			frame_timing->requeued_us = monotonic_us();
 
 		if (packet.index || !packet.bytesused || packet.bytesused > coded.length)
 			fail("Cedrus returned an invalid H.264 payload.");
 		if (fwrite(coded.data, 1, packet.bytesused, file) != packet.bytesused)
 			check(-1, "write H.264 output");
+		if (frame_timing)
+			frame_timing->written_us = monotonic_us();
 		queue_capture(encoder, packet.index);
 	}
 
@@ -394,5 +500,9 @@ int main(int argc, char **argv)
 		fprintf(stderr, "Encoded %u frames at %.2f fps with %" PRIu64 " ISP sequence gaps\n",
 			frames, (frames - 1) * 1000000.0 / (last_timestamp - first_timestamp),
 			gaps);
+	if (timing) {
+		report_gap_timing(timing);
+		free(timing);
+	}
 	return EXIT_SUCCESS;
 }
