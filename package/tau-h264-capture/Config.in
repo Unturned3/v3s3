@@ -1,0 +1,5 @@
+config BR2_PACKAGE_TAU_H264_CAPTURE
+	bool "tau-h264-capture"
+	help
+	  Pass NV12 DMA-BUFs from Tau's camera ISP to the Cedrus H.264
+	  encoder for record-h264.sh.

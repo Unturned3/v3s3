@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: GPL-2.0
+#include <errno.h>
+#include <fcntl.h>
+#include <inttypes.h>
+#include <linux/videodev2.h>
+#include <limits.h>
+#include <poll.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#define CAMERA_BUFFERS 3
+#define CODED_BUFFERS 2
+#define CODED_SIZE (2 * 1024 * 1024)
+#define FPS 30
+#define WARMUP_FRAMES 2
+
+struct mapping {
+	void *data;
+	size_t length;
+};
+
+static void fail(const char *message)
+{
+	fprintf(stderr, "%s\n", message);
+	exit(EXIT_FAILURE);
+}
+
+static void check(int ret, const char *operation)
+{
+	if (ret < 0) {
+		perror(operation);
+		exit(EXIT_FAILURE);
+	}
+}
+
+static void xioctl(int fd, unsigned long request, void *arg, const char *name)
+{
+	int ret;
+
+	do {
+		ret = ioctl(fd, request, arg);
+	} while (ret < 0 && errno == EINTR);
+	check(ret, name);
+}
+
+static struct v4l2_pix_format set_format(int fd, enum v4l2_buf_type type,
+					 unsigned int width, unsigned int height,
+					 unsigned int fourcc, unsigned int size)
+{
+	struct v4l2_format format = {
+		.type = type,
+		.fmt.pix = {
+			.width = width,
+			.height = height,
+			.pixelformat = fourcc,
+			.field = V4L2_FIELD_NONE,
+			.sizeimage = size,
+		},
+	};
+
+	xioctl(fd, VIDIOC_S_FMT, &format, "VIDIOC_S_FMT");
+	if (format.fmt.pix.width != width || format.fmt.pix.height != height ||
+	    format.fmt.pix.pixelformat != fourcc)
+		fail("Driver returned different format dimensions or pixel format.");
+	return format.fmt.pix;
+}
+
+static void set_rectangle(int fd, enum v4l2_buf_type type, unsigned int target,
+			   unsigned int width, unsigned int height)
+{
+	struct v4l2_selection selection = {
+		.type = type,
+		.target = target,
+		.r = { .width = width, .height = height },
+	};
+
+	xioctl(fd, VIDIOC_S_SELECTION, &selection,
+	       type == V4L2_BUF_TYPE_VIDEO_CAPTURE ? "ISP compose" : "Cedrus crop");
+	if (selection.r.left || selection.r.top ||
+	    selection.r.width != width || selection.r.height != height)
+		fail("Driver returned a different active rectangle.");
+}
+
+static void request_buffers(int fd, enum v4l2_buf_type type,
+			    enum v4l2_memory memory, unsigned int count,
+			    const char *name)
+{
+	struct v4l2_requestbuffers request = {
+		.type = type, .memory = memory, .count = count,
+	};
+
+	xioctl(fd, VIDIOC_REQBUFS, &request, name);
+	if (request.count < count)
+		fail("Driver allocated too few video buffers.");
+}
+
+static struct mapping map_buffer(int fd, enum v4l2_buf_type type,
+				  unsigned int index, int prot)
+{
+	struct v4l2_buffer buf = {
+		.type = type, .memory = V4L2_MEMORY_MMAP, .index = index,
+	};
+	struct mapping mapping;
+
+	xioctl(fd, VIDIOC_QUERYBUF, &buf, "VIDIOC_QUERYBUF");
+	mapping.length = buf.length;
+	mapping.data = mmap(NULL, buf.length, prot, MAP_SHARED, fd, buf.m.offset);
+	if (mapping.data == MAP_FAILED)
+		check(-1, "mmap video buffer");
+	return mapping;
+}
+
+static void queue_capture(int fd, unsigned int index)
+{
+	struct v4l2_buffer buf = {
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+		.memory = V4L2_MEMORY_MMAP,
+		.index = index,
+	};
+
+	xioctl(fd, VIDIOC_QBUF, &buf, "VIDIOC_QBUF CAPTURE");
+}
+
+static void stream(int fd, enum v4l2_buf_type type, bool on, const char *name)
+{
+	xioctl(fd, on ? VIDIOC_STREAMON : VIDIOC_STREAMOFF, &type, name);
+}
+
+static struct v4l2_buffer dequeue(int fd, enum v4l2_buf_type type,
+				  enum v4l2_memory memory, const char *name)
+{
+	struct v4l2_buffer buf = { .type = type, .memory = memory };
+	struct pollfd wait = {
+		.fd = fd, .events = type == V4L2_BUF_TYPE_VIDEO_CAPTURE ? POLLIN : POLLOUT,
+	};
+	int ret;
+
+	do {
+		ret = poll(&wait, 1, 3000);
+	} while (ret < 0 && errno == EINTR);
+	check(ret, name);
+	if (!ret) {
+		fprintf(stderr, "%s timed out\n", name);
+		exit(EXIT_FAILURE);
+	}
+	xioctl(fd, VIDIOC_DQBUF, &buf, name);
+	if (buf.flags & V4L2_BUF_FLAG_ERROR) {
+		fprintf(stderr, "%s returned an error buffer\n", name);
+		exit(EXIT_FAILURE);
+	}
+	return buf;
+}
+
+static void encoder_controls(int fd, unsigned int height)
+{
+	struct v4l2_streamparm rate = {
+		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
+		.parm.output.timeperframe = { 1, FPS },
+	};
+	struct v4l2_ext_control values[] = {
+		{ .id = V4L2_CID_MPEG_VIDEO_H264_LEVEL,
+		  .value = height == 1080 ? V4L2_MPEG_VIDEO_H264_LEVEL_4_0
+					  : V4L2_MPEG_VIDEO_H264_LEVEL_3_1 },
+		{ .id = V4L2_CID_MPEG_VIDEO_H264_I_FRAME_QP, .value = 22 },
+		{ .id = V4L2_CID_MPEG_VIDEO_H264_P_FRAME_QP, .value = 24 },
+		{ .id = V4L2_CID_MPEG_VIDEO_GOP_SIZE, .value = FPS },
+		{ .id = V4L2_CID_MPEG_VIDEO_GOP_CLOSURE, .value = 1 },
+		{ .id = V4L2_CID_MPEG_VIDEO_PREPEND_SPSPPS_TO_IDR, .value = 1 },
+	};
+	struct v4l2_ext_controls settings = {
+		.count = sizeof(values) / sizeof(values[0]), .controls = values,
+	};
+
+	xioctl(fd, VIDIOC_S_PARM, &rate, "Cedrus frame interval");
+	xioctl(fd, VIDIOC_S_EXT_CTRLS, &settings, "Cedrus H.264 controls");
+}
+
+static int export_camera(int fd, unsigned int index, unsigned int width,
+			  unsigned int height, unsigned int padded_height,
+			  size_t size)
+{
+	struct v4l2_exportbuffer exp = {
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE, .index = index,
+		.flags = O_CLOEXEC | O_RDWR,
+	};
+
+	if (height < padded_height) {
+		struct mapping map = map_buffer(fd, exp.type, index, PROT_WRITE);
+		unsigned char *pixels = map.data;
+		size_t luma = (size_t)width * padded_height;
+		size_t pad = (size_t)width * (padded_height - height);
+
+		if (map.length < size)
+			fail("ISP buffer is smaller than the padded NV12 image.");
+		/* Write neutral padding once. The ISP writes only the active rows. */
+		memset(pixels + luma - pad, 0, pad);
+		memset(pixels + size - pad / 2, 128, pad / 2);
+		check(munmap(map.data, map.length), "munmap ISP buffer");
+	}
+
+	xioctl(fd, VIDIOC_EXPBUF, &exp, "ISP VIDIOC_EXPBUF");
+	queue_capture(fd, index);
+	return exp.fd;
+}
+
+static int64_t timestamp_us(struct timeval timestamp)
+{
+	return (int64_t)timestamp.tv_sec * 1000000 + timestamp.tv_usec;
+}
+
+int main(int argc, char **argv)
+{
+	const enum v4l2_buf_type capture = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	const enum v4l2_buf_type output = V4L2_BUF_TYPE_VIDEO_OUTPUT;
+	unsigned int width, height, padded_height, frames;
+	struct v4l2_pix_format isp_format, raw_format;
+	struct mapping coded[CODED_BUFFERS];
+	int exported[CAMERA_BUFFERS];
+	int64_t first_timestamp = 0, last_timestamp = 0;
+	uint64_t gaps = 0;
+	uint32_t last_sequence = 0;
+	unsigned long count;
+	char *end;
+	int isp, encoder;
+	FILE *file;
+
+	if (argc != 7)
+		fail("Usage: tau-h264-capture ISP ENCODER WIDTH HEIGHT FRAMES OUTPUT.h264");
+	if (!strcmp(argv[3], "1920") && !strcmp(argv[4], "1080")) {
+		width = 1920;
+		height = 1080;
+	} else if (!strcmp(argv[3], "640") && !strcmp(argv[4], "480")) {
+		width = 640;
+		height = 480;
+	} else {
+		fail("Unsupported camera dimensions.");
+	}
+	errno = 0;
+	count = strtoul(argv[5], &end, 10);
+	if (*end || !count || count > INT_MAX || errno)
+		fail("Invalid frame count.");
+	frames = count;
+	padded_height = (height + 15) & ~15U;
+
+	file = fopen(argv[6], "wb");
+	if (!file)
+		check(-1, argv[6]);
+	isp = open(argv[1], O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	check(isp, argv[1]);
+	encoder = open(argv[2], O_RDWR | O_NONBLOCK | O_CLOEXEC);
+	check(encoder, argv[2]);
+
+	isp_format = set_format(isp, capture, width, padded_height, V4L2_PIX_FMT_NV12, 0);
+	raw_format = set_format(encoder, output, width, padded_height, V4L2_PIX_FMT_NV12, 0);
+	if (isp_format.bytesperline != width || raw_format.bytesperline != width ||
+	    isp_format.sizeimage != width * padded_height * 3 / 2 ||
+	    isp_format.sizeimage != raw_format.sizeimage)
+		fail("ISP and Cedrus NV12 buffer layouts do not match.");
+	set_format(encoder, capture, width, padded_height, V4L2_PIX_FMT_H264, CODED_SIZE);
+	if (height != padded_height) {
+		set_rectangle(isp, capture, V4L2_SEL_TGT_COMPOSE, width, height);
+		set_rectangle(encoder, output, V4L2_SEL_TGT_CROP, width, height);
+	}
+	encoder_controls(encoder, height);
+
+	request_buffers(isp, capture, V4L2_MEMORY_MMAP, CAMERA_BUFFERS, "ISP camera buffers");
+	request_buffers(encoder, output, V4L2_MEMORY_DMABUF, CAMERA_BUFFERS, "Cedrus DMA-BUF slots");
+	request_buffers(encoder, capture, V4L2_MEMORY_MMAP, CODED_BUFFERS, "Cedrus bitstream buffers");
+
+	for (unsigned int i = 0; i < CAMERA_BUFFERS; i++)
+		exported[i] = export_camera(isp, i, width, height, padded_height,
+					    isp_format.sizeimage);
+	for (unsigned int i = 0; i < CODED_BUFFERS; i++) {
+		coded[i] = map_buffer(encoder, capture, i, PROT_READ | PROT_WRITE);
+		queue_capture(encoder, i);
+	}
+
+	stream(encoder, output, true, "Cedrus raw STREAMON");
+	stream(encoder, capture, true, "Cedrus coded STREAMON");
+	stream(isp, capture, true, "ISP STREAMON");
+
+	for (unsigned int i = 0; i < frames + WARMUP_FRAMES; i++) {
+		struct v4l2_buffer camera = dequeue(isp, capture, V4L2_MEMORY_MMAP,
+						    "ISP VIDIOC_DQBUF");
+		struct v4l2_buffer raw = {
+			.type = output, .memory = V4L2_MEMORY_DMABUF,
+			.index = camera.index, .bytesused = camera.bytesused,
+			.length = isp_format.sizeimage, .timestamp = camera.timestamp,
+			.field = V4L2_FIELD_NONE,
+		};
+		struct v4l2_buffer packet;
+
+		if (camera.index >= CAMERA_BUFFERS || camera.bytesused != isp_format.sizeimage)
+			fail("ISP returned an unexpected buffer index or payload.");
+		if (i < WARMUP_FRAMES) {
+			queue_capture(isp, camera.index);
+			continue;
+		}
+		last_timestamp = timestamp_us(camera.timestamp);
+		if (i == WARMUP_FRAMES)
+			first_timestamp = last_timestamp;
+		else
+			gaps += (uint32_t)(camera.sequence - last_sequence - 1);
+		last_sequence = camera.sequence;
+
+		raw.m.fd = exported[camera.index];
+		xioctl(encoder, VIDIOC_QBUF, &raw, "Cedrus raw VIDIOC_QBUF");
+		packet = dequeue(encoder, capture, V4L2_MEMORY_MMAP, "Cedrus coded VIDIOC_DQBUF");
+		raw = dequeue(encoder, output, V4L2_MEMORY_DMABUF, "Cedrus raw VIDIOC_DQBUF");
+		if (raw.index != camera.index)
+			fail("Cedrus returned an unexpected input slot.");
+		queue_capture(isp, camera.index);
+
+		if (packet.index >= CODED_BUFFERS || !packet.bytesused ||
+		    packet.bytesused > coded[packet.index].length)
+			fail("Cedrus returned an invalid H.264 payload.");
+		if (fwrite(coded[packet.index].data, 1, packet.bytesused, file) != packet.bytesused)
+			check(-1, "write H.264 output");
+		queue_capture(encoder, packet.index);
+	}
+
+	stream(isp, capture, false, "ISP STREAMOFF");
+	stream(encoder, output, false, "Cedrus raw STREAMOFF");
+	stream(encoder, capture, false, "Cedrus coded STREAMOFF");
+	check(fclose(file), "close H.264 output");
+	if (frames > 1 && last_timestamp > first_timestamp)
+		fprintf(stderr, "Encoded %u frames at %.2f fps with %" PRIu64 " ISP sequence gaps\n",
+			frames, (frames - 1) * 1000000.0 / (last_timestamp - first_timestamp),
+			gaps);
+	return EXIT_SUCCESS;
+}

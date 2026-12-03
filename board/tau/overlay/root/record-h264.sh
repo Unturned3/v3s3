@@ -9,7 +9,7 @@ die() {
 
 usage() {
 	printf '%s\n' "Usage: $0 WIDTH HEIGHT SECONDS OUTPUT" \
-		"Supported resolution: 640 480 at 30 fps." >&2
+		"Supported resolutions: 640 480 and 1920 1080 at 30 fps." >&2
 }
 
 find_media() {
@@ -23,23 +23,17 @@ find_media() {
 	return 1
 }
 
-capture_frames() {
-	v4l2-ctl -d "$capture" --stream-mmap=3 --stream-poll --stream-skip=2 \
-		--stream-count="$frames" --stream-to=-
-}
-
-encode_frames() {
-	v4l2-ctl -d "$encoder" \
-		--set-fmt-video="width=$width,height=$height,pixelformat=H264,sizeimage=1048576" \
-		--set-fmt-video-out="width=$width,height=$height,pixelformat=NV12" \
-		--set-output-parm="$fps" --stream-mmap=3 --stream-out-mmap=3 \
-		-c "h264_i_frame_qp_value=22,h264_p_frame_qp_value=24,video_gop_size=$fps,prepend_sps_and_pps_to_idr=1" \
-		--stream-from=- --stream-count="$frames" --stream-to="$work/clip.h264"
-}
-
 stream_failed() {
-	tail -n 8 "$work/isp.log" "$work/cedrus.log" >&2
+	tail -n 8 "$work/capture.log" >&2
 	die "$1"
+}
+
+stop_recording() {
+	if [ -n "${capture_pid:-}" ]; then
+		kill "$capture_pid" 2>/dev/null || :
+		wait "$capture_pid" 2>/dev/null || :
+	fi
+	exit 1
 }
 
 if [ "${1:-}" = "--help" ]; then
@@ -49,8 +43,10 @@ fi
 [ "$#" -eq 4 ] || { usage; exit 2; }
 width=$1
 height=$2
+fps=30
 case "$width $height" in
-	'640 480') fps=30 ;;
+	'640 480') hblank=2920 vblank=2936 exposure=2700 ;;
+	'1920 1080') hblank=1528 vblank=683 exposure=1680 ;;
 	*) usage; exit 2 ;;
 esac
 frames=$(awk -v seconds="$3" -v fps="$fps" '
@@ -71,14 +67,14 @@ esac
 directory=${output%/*}
 [ -n "$directory" ] || directory=/
 
-for tool in media-ctl v4l2-ctl ffmpeg flock; do
+for tool in media-ctl v4l2-ctl tau-h264-capture ffmpeg flock; do
 	command -v "$tool" >/dev/null || die "Missing $tool."
 done
 exec 9>/run/tau-record-h264.lock
 flock -n 9 || die "Another recording is in progress."
 work=$(mktemp -d "$directory/.tau-record.XXXXXX")
 trap 'rm -rf "$work"' EXIT
-trap 'exit 1' HUP INT TERM
+trap stop_recording HUP INT TERM
 
 sensor_id=1-0010
 sensor_name="imx219 $sensor_id"
@@ -98,15 +94,19 @@ v4l2-ctl -d "$sensor" -c horizontal_flip=0,vertical_flip=0
 format="SRGGB10_1X10/${width}x${height}"
 media-ctl -d "$isp" -V \
 	"\"$sensor_name\":0[fmt:$format field:none],\"sun6i-mipi-csi2\":0[fmt:$format field:none],\"sun6i-csi-bridge\":0[fmt:$format field:none],\"sun6i-isp-proc\":0[fmt:$format field:none]"
-v4l2-ctl -d "$sensor" -c test_pattern=0,horizontal_blanking=2920,vertical_blanking=2936
-v4l2-ctl -d "$sensor" -c "exposure=${TAU_EXPOSURE:-2700},analogue_gain=${TAU_ANALOGUE_GAIN:-180},digital_gain=${TAU_DIGITAL_GAIN:-1536}"
-v4l2-ctl -d "$capture" --set-fmt-video="width=$width,height=$height,pixelformat=NV12"
+v4l2-ctl -d "$sensor" -c "test_pattern=0,horizontal_blanking=$hblank,vertical_blanking=$vblank"
+v4l2-ctl -d "$sensor" -c "exposure=${TAU_EXPOSURE:-$exposure},analogue_gain=${TAU_ANALOGUE_GAIN:-180},digital_gain=${TAU_DIGITAL_GAIN:-1536}"
 
 printf 'Recording %s frames at %sx%s and %s fps\n' "$frames" "$width" "$height" "$fps" >&2
-if ! capture_frames 2>"$work/isp.log" | encode_frames >"$work/cedrus.log" 2>&1; then
+tau-h264-capture "$capture" "$encoder" "$width" "$height" "$frames" "$work/clip.h264" \
+	2>"$work/capture.log" &
+capture_pid=$!
+if ! wait "$capture_pid"; then
 	stream_failed "Camera capture or encoding failed."
 fi
+capture_pid=
 [ -s "$work/clip.h264" ] || stream_failed "Cedrus returned no H.264 frames."
+cat "$work/capture.log" >&2
 
 timing="setts=pts=N/($fps*TB):dts=N/($fps*TB):duration=1/($fps*TB)"
 ffmpeg -nostdin -loglevel error -xerror \
