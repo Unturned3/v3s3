@@ -115,8 +115,12 @@ static unsigned int request_buffers(int fd, enum v4l2_buf_type type,
 	};
 
 	xioctl(fd, VIDIOC_REQBUFS, &request, name);
-	if (request.count < count)
-		fail("Driver allocated too few video buffers.");
+	if (request.count < count) {
+		/* Videobuf2 can return a partial allocation as a successful ioctl. */
+		fprintf(stderr, "%s: allocated %u of %u requested buffers\n",
+			name, request.count, count);
+		exit(EX_TEMPFAIL);
+	}
 	return request.count;
 }
 
