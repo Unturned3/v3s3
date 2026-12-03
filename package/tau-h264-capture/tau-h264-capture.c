@@ -15,7 +15,8 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
-#define CAMERA_BUFFERS 3
+#define DEFAULT_CAMERA_BUFFERS 3
+#define MAX_CAMERA_BUFFERS 4
 #define CODED_SIZE (2 * 1024 * 1024)
 #define FPS 30
 #define WARMUP_FRAMES 2
@@ -105,9 +106,9 @@ static void set_rectangle(int fd, enum v4l2_buf_type type, unsigned int target,
 		fail("Driver returned a different active rectangle.");
 }
 
-static void request_buffers(int fd, enum v4l2_buf_type type,
-			    enum v4l2_memory memory, unsigned int count,
-			    const char *name)
+static unsigned int request_buffers(int fd, enum v4l2_buf_type type,
+				    enum v4l2_memory memory, unsigned int count,
+				    const char *name)
 {
 	struct v4l2_requestbuffers request = {
 		.type = type, .memory = memory, .count = count,
@@ -116,6 +117,7 @@ static void request_buffers(int fd, enum v4l2_buf_type type,
 	xioctl(fd, VIDIOC_REQBUFS, &request, name);
 	if (request.count < count)
 		fail("Driver allocated too few video buffers.");
+	return request.count;
 }
 
 static struct mapping map_buffer(int fd, enum v4l2_buf_type type,
@@ -240,12 +242,15 @@ int main(int argc, char **argv)
 	const enum v4l2_buf_type capture = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	const enum v4l2_buf_type output = V4L2_BUF_TYPE_VIDEO_OUTPUT;
 	unsigned int width, height, padded_height, frames;
+	unsigned int camera_buffers = DEFAULT_CAMERA_BUFFERS;
+	unsigned int isp_allocated;
 	struct v4l2_pix_format isp_format, raw_format;
 	struct mapping coded;
-	int exported[CAMERA_BUFFERS];
+	int exported[MAX_CAMERA_BUFFERS];
 	int64_t first_timestamp = 0, last_timestamp = 0;
 	uint64_t gaps = 0;
 	uint32_t last_sequence = 0;
+	const char *buffer_option;
 	unsigned long count;
 	char *end;
 	int isp, encoder;
@@ -257,6 +262,13 @@ int main(int argc, char **argv)
 	}
 	if (argc != 7)
 		fail("Usage: tau-h264-capture ISP ENCODER WIDTH HEIGHT FRAMES OUTPUT.h264");
+	buffer_option = getenv("TAU_CAPTURE_BUFFERS");
+	if (buffer_option) {
+		if (strlen(buffer_option) != 1 ||
+		    buffer_option[0] < '2' || buffer_option[0] > '4')
+			fail("TAU_CAPTURE_BUFFERS must be 2, 3 or 4.");
+		camera_buffers = buffer_option[0] - '0';
+	}
 	if (!strcmp(argv[3], "1920") && !strcmp(argv[4], "1080")) {
 		width = 1920;
 		height = 1080;
@@ -295,7 +307,7 @@ int main(int argc, char **argv)
 	encoder_controls(encoder, height);
 
 	/* Allocate the encoder's large DMA buffers before the ISP queue. */
-	request_buffers(encoder, output, V4L2_MEMORY_DMABUF, CAMERA_BUFFERS, "Cedrus DMA-BUF slots");
+	request_buffers(encoder, output, V4L2_MEMORY_DMABUF, camera_buffers, "Cedrus DMA-BUF slots");
 	request_buffers(encoder, capture, V4L2_MEMORY_MMAP, 1, "Cedrus bitstream buffer");
 
 	coded = map_buffer(encoder, capture, 0);
@@ -303,11 +315,15 @@ int main(int argc, char **argv)
 	stream(encoder, output, true, "Cedrus raw STREAMON");
 	stream(encoder, capture, true, "Cedrus coded STREAMON");
 
-	request_buffers(isp, capture, V4L2_MEMORY_MMAP, CAMERA_BUFFERS, "ISP camera buffers");
-	for (unsigned int i = 0; i < CAMERA_BUFFERS; i++)
+	isp_allocated = request_buffers(isp, capture, V4L2_MEMORY_MMAP, camera_buffers,
+					"ISP camera buffers");
+	/* Videobuf2 may allocate extra slots to meet the driver's minimum. */
+	for (unsigned int i = 0; i < camera_buffers; i++)
 		exported[i] = export_camera(isp, i, width, height, padded_height,
 					    isp_format.sizeimage);
 	stream(isp, capture, true, "ISP STREAMON");
+	fprintf(stderr, "ISP buffers: %u allocated, %u queued for capture\n",
+		isp_allocated, camera_buffers);
 
 	for (unsigned int i = 0; i < frames + WARMUP_FRAMES; i++) {
 		struct v4l2_buffer camera = dequeue(isp, capture, V4L2_MEMORY_MMAP,
@@ -319,18 +335,36 @@ int main(int argc, char **argv)
 			.field = V4L2_FIELD_NONE,
 		};
 		struct v4l2_buffer packet;
+		int64_t timestamp;
 
-		if (camera.index >= CAMERA_BUFFERS || camera.bytesused != isp_format.sizeimage)
+		if (camera.index >= camera_buffers || camera.bytesused != isp_format.sizeimage)
 			fail("ISP returned an unexpected buffer index or payload.");
 		if (i < WARMUP_FRAMES) {
 			queue_capture(isp, camera.index);
 			continue;
 		}
-		last_timestamp = timestamp_us(camera.timestamp);
-		if (i == WARMUP_FRAMES)
-			first_timestamp = last_timestamp;
-		else
-			gaps += (uint32_t)(camera.sequence - last_sequence - 1);
+		timestamp = timestamp_us(camera.timestamp);
+		if (i == WARMUP_FRAMES) {
+			first_timestamp = timestamp;
+		} else {
+			uint32_t step = camera.sequence - last_sequence;
+
+			if (!step || step > INT32_MAX)
+				fprintf(stderr, "ISP sequence anomaly: previous=%" PRIu32
+					" current=%" PRIu32 " timestamp_us=%" PRId64 "\n",
+					last_sequence, camera.sequence, timestamp);
+			else if (step > 1) {
+				uint32_t missing = step - 1;
+
+				gaps += missing;
+				fprintf(stderr, "ISP gap: previous=%" PRIu32 " current=%" PRIu32
+					" missing=%" PRIu32 " timestamp_us=%" PRId64
+					" interval_us=%" PRId64 "\n",
+					last_sequence, camera.sequence, missing, timestamp,
+					timestamp - last_timestamp);
+			}
+		}
+		last_timestamp = timestamp;
 		last_sequence = camera.sequence;
 
 		raw.m.fd = exported[camera.index];
