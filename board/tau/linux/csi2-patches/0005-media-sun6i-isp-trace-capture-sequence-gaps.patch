@@ -1,0 +1,345 @@
+From 78d15a4ca9757b521f3caba9abf823805e3b7188 Mon Sep 17 00:00:00 2001
+From: Tau <tau@localhost>
+Date: Thu, 3 Dec 2026 20:09:31 +0000
+Subject: [PATCH] media: sun6i-isp: retain recent IRQ and queue state around
+ sequence gaps
+
+Enable per-stream capture diagnostics with trace_capture. Retain a
+bounded history of IRQ status and buffer transitions. Print totals and
+gap histories on STREAMOFF so logging does not run during capture.
+---
+ .../staging/media/sunxi/sun6i-isp/sun6i_isp.c |   2 +
+ .../media/sunxi/sun6i-isp/sun6i_isp_capture.c | 211 +++++++++++++++++-
+ .../media/sunxi/sun6i-isp/sun6i_isp_capture.h |   3 +
+ 3 files changed, 213 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp.c b/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp.c
+index 6877f2b..1fa3029 100755
+--- a/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp.c
++++ b/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp.c
+@@ -261,6 +261,8 @@ static irqreturn_t sun6i_isp_interrupt(int irq, void *private)
+ 	 * at the same time (one ISR call), handle them in chronology order.
+ 	 */
+ 
++	sun6i_isp_capture_trace_irq(isp_dev, status);
++
+ 	if (status & SUN6I_ISP_FE_INT_STA_FINISH)
+ 		sun6i_isp_capture_finish(isp_dev);
+ 
+diff --git a/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp_capture.c b/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp_capture.c
+index ecb4b7d..7c53d4e 100755
+--- a/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp_capture.c
++++ b/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp_capture.c
+@@ -4,6 +4,8 @@
+  * Author: Paul Kocialkowski <paul.kocialkowski@bootlin.com>
+  */
+ 
++#include <linux/moduleparam.h>
++#include <linux/slab.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-event.h>
+ #include <media/v4l2-ioctl.h>
+@@ -145,6 +147,198 @@ void sun6i_isp_capture_configure(struct sun6i_isp_device *isp_dev)
+ 			     SUN6I_ISP_MCH_CFG_STRIDE_UV_DIV4(stride_chroma_div4));
+ }
+ 
++/* Capture diagnostics */
++
++#define SUN6I_ISP_TRACE_HISTORY	16
++#define SUN6I_ISP_TRACE_GAPS	16
++
++static bool trace_capture;
++module_param(trace_capture, bool, 0644);
++MODULE_PARM_DESC(trace_capture, "Log capture sequence gaps and recent queue state at stream stop");
++
++enum sun6i_isp_trace_type {
++	SUN6I_ISP_TRACE_IRQ,
++	SUN6I_ISP_TRACE_QUEUE,
++	SUN6I_ISP_TRACE_STAGE,
++	SUN6I_ISP_TRACE_EMPTY,
++	SUN6I_ISP_TRACE_LOAD_NO_PENDING,
++	SUN6I_ISP_TRACE_DONE,
++};
++
++static const char * const sun6i_isp_trace_names[] = {
++	[SUN6I_ISP_TRACE_IRQ] = "irq",
++	[SUN6I_ISP_TRACE_QUEUE] = "queue",
++	[SUN6I_ISP_TRACE_STAGE] = "stage",
++	[SUN6I_ISP_TRACE_EMPTY] = "empty",
++	[SUN6I_ISP_TRACE_LOAD_NO_PENDING] = "load-no-pending",
++	[SUN6I_ISP_TRACE_DONE] = "done",
++};
++
++struct sun6i_isp_trace_event {
++	u64 time_ns;
++	u32 sequence;
++	u32 status;
++	int active_index;
++	int pending_index;
++	int buffer_index;
++	enum sun6i_isp_trace_type type;
++};
++
++struct sun6i_isp_trace_gap {
++	u32 previous;
++	u32 sequence;
++	unsigned int count;
++	struct sun6i_isp_trace_event events[SUN6I_ISP_TRACE_HISTORY];
++};
++
++struct sun6i_isp_capture_trace {
++	unsigned int event_count;
++	unsigned int done_count;
++	unsigned int gap_count;
++	u32 last_sequence;
++	unsigned int finish_count;
++	unsigned int load_count;
++	unsigned int empty_count;
++	unsigned int no_pending_count;
++	struct sun6i_isp_trace_event history[SUN6I_ISP_TRACE_HISTORY];
++	struct sun6i_isp_trace_gap gaps[SUN6I_ISP_TRACE_GAPS];
++};
++
++/* Call with the capture queue lock held. */
++static void sun6i_isp_trace_event(struct sun6i_isp_capture_state *state,
++				  enum sun6i_isp_trace_type type,
++				  int index, u32 status, u64 time_ns)
++{
++	struct sun6i_isp_capture_trace *trace = state->trace;
++	struct sun6i_isp_trace_event *event;
++
++	if (!trace)
++		return;
++
++	event = &trace->history[trace->event_count++ % SUN6I_ISP_TRACE_HISTORY];
++	event->time_ns = time_ns ? time_ns : ktime_get_ns();
++	event->sequence = state->sequence;
++	event->status = status;
++	event->active_index = state->current ? state->current->v4l2_buffer.vb2_buf.index : -1;
++	event->pending_index = state->pending ? state->pending->v4l2_buffer.vb2_buf.index : -1;
++	event->buffer_index = index;
++	event->type = type;
++
++	if (type == SUN6I_ISP_TRACE_EMPTY)
++		trace->empty_count++;
++	if (type == SUN6I_ISP_TRACE_LOAD_NO_PENDING)
++		trace->no_pending_count++;
++}
++
++void sun6i_isp_capture_trace_irq(struct sun6i_isp_device *isp_dev, u32 status)
++{
++	struct sun6i_isp_capture_state *state = &isp_dev->capture.state;
++	struct sun6i_isp_capture_trace *trace;
++	unsigned long flags;
++
++	if (!READ_ONCE(state->trace))
++		return;
++
++	spin_lock_irqsave(&state->lock, flags);
++	trace = state->trace;
++	if (trace) {
++		trace->finish_count += !!(status & SUN6I_ISP_FE_INT_STA_FINISH);
++		trace->load_count += !!(status & SUN6I_ISP_FE_INT_STA_PARA_LOAD);
++		sun6i_isp_trace_event(state, SUN6I_ISP_TRACE_IRQ, -1, status, 0);
++	}
++	spin_unlock_irqrestore(&state->lock, flags);
++}
++
++/* Call with the capture queue lock held, before returning the buffer to vb2. */
++static void sun6i_isp_trace_done(struct sun6i_isp_capture_state *state,
++				 const struct vb2_buffer *buffer)
++{
++	struct sun6i_isp_capture_trace *trace = state->trace;
++	struct sun6i_isp_trace_gap *gap;
++	unsigned int start, i;
++
++	if (!trace)
++		return;
++
++	sun6i_isp_trace_event(state, SUN6I_ISP_TRACE_DONE, buffer->index, 0,
++			       buffer->timestamp);
++
++	if (trace->done_count && state->sequence - trace->last_sequence != 1 &&
++	    trace->gap_count++ < SUN6I_ISP_TRACE_GAPS) {
++		gap = &trace->gaps[trace->gap_count - 1];
++		gap->previous = trace->last_sequence;
++		gap->sequence = state->sequence;
++		gap->count = min(trace->event_count, (unsigned int)SUN6I_ISP_TRACE_HISTORY);
++		start = trace->event_count - gap->count;
++		for (i = 0; i < gap->count; i++)
++			gap->events[i] = trace->history[(start + i) % SUN6I_ISP_TRACE_HISTORY];
++	}
++
++	trace->last_sequence = state->sequence;
++	trace->done_count++;
++}
++
++static void sun6i_isp_trace_start(struct sun6i_isp_device *isp_dev)
++{
++	struct sun6i_isp_capture_state *state = &isp_dev->capture.state;
++	struct sun6i_isp_capture_trace *trace;
++	unsigned long flags;
++
++	if (!READ_ONCE(trace_capture))
++		return;
++
++	trace = kvzalloc(sizeof(*trace), GFP_KERNEL);
++	if (!trace) {
++		dev_warn(isp_dev->dev, "capture trace allocation failed\n");
++		return;
++	}
++
++	spin_lock_irqsave(&state->lock, flags);
++	WRITE_ONCE(state->trace, trace);
++	spin_unlock_irqrestore(&state->lock, flags);
++}
++
++static void sun6i_isp_trace_stop(struct sun6i_isp_device *isp_dev)
++{
++	struct sun6i_isp_capture_state *state = &isp_dev->capture.state;
++	struct sun6i_isp_capture_trace *trace;
++	unsigned long flags;
++	unsigned int stored, i, j;
++
++	spin_lock_irqsave(&state->lock, flags);
++	trace = state->trace;
++	WRITE_ONCE(state->trace, NULL);
++	spin_unlock_irqrestore(&state->lock, flags);
++	if (!trace)
++		return;
++
++	/* Keep printk off the streaming and IRQ paths. */
++	stored = min(trace->gap_count, (unsigned int)SUN6I_ISP_TRACE_GAPS);
++	dev_info(isp_dev->dev,
++		 "capture trace: finish=%u load=%u done=%u empty=%u load_no_pending=%u discontinuities=%u histories=%u\n",
++		 trace->finish_count, trace->load_count, trace->done_count,
++		 trace->empty_count, trace->no_pending_count, trace->gap_count, stored);
++
++	for (i = 0; i < stored; i++) {
++		const struct sun6i_isp_trace_gap *gap = &trace->gaps[i];
++
++		dev_info(isp_dev->dev, "capture discontinuity: previous=%u sequence=%u\n",
++			 gap->previous, gap->sequence);
++		for (j = 0; j < gap->count; j++) {
++			const struct sun6i_isp_trace_event *event = &gap->events[j];
++
++			dev_info(isp_dev->dev,
++				 "capture event: ns=%llu type=%s seq=%u status=%#x active=%d pending=%d buffer=%d\n",
++				 (unsigned long long)event->time_ns,
++				 sun6i_isp_trace_names[event->type], event->sequence,
++				 event->status, event->active_index,
++				 event->pending_index, event->buffer_index);
++		}
++	}
++
++	kvfree(trace);
++}
++
+ /* State */
+ 
+ static void sun6i_isp_capture_state_cleanup(struct sun6i_isp_device *isp_dev,
+@@ -193,11 +387,13 @@ void sun6i_isp_capture_state_update(struct sun6i_isp_device *isp_dev,
+ 
+ 	spin_lock_irqsave(&state->lock, flags);
+ 
+-	if (list_empty(&state->queue))
++	if (state->pending)
+ 		goto complete;
+ 
+-	if (state->pending)
++	if (list_empty(&state->queue)) {
++		sun6i_isp_trace_event(state, SUN6I_ISP_TRACE_EMPTY, -1, 0, 0);
+ 		goto complete;
++	}
+ 
+ 	isp_buffer = list_first_entry(&state->queue, struct sun6i_isp_buffer,
+ 				      list);
+@@ -207,6 +403,8 @@ void sun6i_isp_capture_state_update(struct sun6i_isp_device *isp_dev,
+ 	list_del(&isp_buffer->list);
+ 
+ 	state->pending = isp_buffer;
++	sun6i_isp_trace_event(state, SUN6I_ISP_TRACE_STAGE,
++			       isp_buffer->v4l2_buffer.vb2_buf.index, 0, 0);
+ 
+ 	if (update)
+ 		*update = true;
+@@ -222,8 +420,10 @@ void sun6i_isp_capture_state_complete(struct sun6i_isp_device *isp_dev)
+ 
+ 	spin_lock_irqsave(&state->lock, flags);
+ 
+-	if (!state->pending)
++	if (!state->pending) {
++		sun6i_isp_trace_event(state, SUN6I_ISP_TRACE_LOAD_NO_PENDING, -1, 0, 0);
+ 		goto complete;
++	}
+ 
+ 	state->complete = state->current;
+ 	state->current = state->pending;
+@@ -236,6 +436,7 @@ void sun6i_isp_capture_state_complete(struct sun6i_isp_device *isp_dev)
+ 
+ 		vb2_buffer->timestamp = ktime_get_ns();
+ 		isp_buffer->v4l2_buffer.sequence = state->sequence;
++		sun6i_isp_trace_done(state, vb2_buffer);
+ 
+ 		vb2_buffer_done(vb2_buffer, VB2_BUF_STATE_DONE);
+ 
+@@ -306,6 +507,7 @@ static void sun6i_isp_capture_buffer_queue(struct vb2_buffer *vb2_buffer)
+ 
+ 	spin_lock_irqsave(&state->lock, flags);
+ 	list_add_tail(&isp_buffer->list, &state->queue);
++	sun6i_isp_trace_event(state, SUN6I_ISP_TRACE_QUEUE, vb2_buffer->index, 0, 0);
+ 	spin_unlock_irqrestore(&state->lock, flags);
+ 
+ 	/* Update the state to schedule our buffer as soon as possible. */
+@@ -323,6 +525,7 @@ static int sun6i_isp_capture_start_streaming(struct vb2_queue *queue,
+ 	int ret;
+ 
+ 	state->sequence = 0;
++	sun6i_isp_trace_start(isp_dev);
+ 
+ 	ret = video_device_pipeline_alloc_start(video_dev);
+ 	if (ret < 0)
+@@ -342,6 +545,7 @@ error_streaming:
+ 	video_device_pipeline_stop(video_dev);
+ 
+ error_state:
++	sun6i_isp_trace_stop(isp_dev);
+ 	sun6i_isp_capture_state_cleanup(isp_dev, false);
+ 
+ 	return ret;
+@@ -360,6 +564,7 @@ static void sun6i_isp_capture_stop_streaming(struct vb2_queue *queue)
+ 
+ 	video_device_pipeline_stop(video_dev);
+ 
++	sun6i_isp_trace_stop(isp_dev);
+ 	sun6i_isp_capture_state_cleanup(isp_dev, true);
+ }
+ 
+diff --git a/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp_capture.h b/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp_capture.h
+index 1e7d0f7..8857a2b 100755
+--- a/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp_capture.h
++++ b/drivers/staging/media/sunxi/sun6i-isp/sun6i_isp_capture.h
+@@ -17,6 +17,7 @@
+ #define SUN6I_ISP_CAPTURE_HEIGHT_MAX	2448
+ 
+ struct sun6i_isp_device;
++struct sun6i_isp_capture_trace;
+ 
+ struct sun6i_isp_capture_format {
+ 	u32	pixelformat;
+@@ -32,6 +33,7 @@ struct sun6i_isp_capture_state {
+ 	struct sun6i_isp_buffer		*current;
+ 	struct sun6i_isp_buffer		*complete;
+ 
++	struct sun6i_isp_capture_trace	*trace;
+ 	unsigned int			sequence;
+ 	bool				streaming;
+ };
+@@ -70,6 +72,7 @@ void sun6i_isp_capture_state_update(struct sun6i_isp_device *isp_dev,
+ 				    bool *update);
+ void sun6i_isp_capture_state_complete(struct sun6i_isp_device *isp_dev);
+ void sun6i_isp_capture_finish(struct sun6i_isp_device *isp_dev);
++void sun6i_isp_capture_trace_irq(struct sun6i_isp_device *isp_dev, u32 status);
+ 
+ /* Capture */
+ 
