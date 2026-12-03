@@ -15,7 +15,7 @@
 #include <unistd.h>
 
 #define CAMERA_BUFFERS 3
-#define CODED_BUFFERS 2
+#define CODED_BUFFERS 1
 #define CODED_SIZE (2 * 1024 * 1024)
 #define FPS 30
 #define WARMUP_FRAMES 2
@@ -101,7 +101,7 @@ static void request_buffers(int fd, enum v4l2_buf_type type,
 }
 
 static struct mapping map_buffer(int fd, enum v4l2_buf_type type,
-				  unsigned int index, int prot)
+				  unsigned int index)
 {
 	struct v4l2_buffer buf = {
 		.type = type, .memory = V4L2_MEMORY_MMAP, .index = index,
@@ -110,7 +110,8 @@ static struct mapping map_buffer(int fd, enum v4l2_buf_type type,
 
 	xioctl(fd, VIDIOC_QUERYBUF, &buf, "VIDIOC_QUERYBUF");
 	mapping.length = buf.length;
-	mapping.data = mmap(NULL, buf.length, prot, MAP_SHARED, fd, buf.m.offset);
+	mapping.data = mmap(NULL, buf.length, PROT_READ | PROT_WRITE, MAP_SHARED,
+			    fd, buf.m.offset);
 	if (mapping.data == MAP_FAILED)
 		check(-1, "mmap video buffer");
 	return mapping;
@@ -191,7 +192,7 @@ static int export_camera(int fd, unsigned int index, unsigned int width,
 	};
 
 	if (height < padded_height) {
-		struct mapping map = map_buffer(fd, exp.type, index, PROT_WRITE);
+		struct mapping map = map_buffer(fd, exp.type, index);
 		unsigned char *pixels = map.data;
 		size_t luma = (size_t)width * padded_height;
 		size_t pad = (size_t)width * (padded_height - height);
@@ -269,20 +270,21 @@ int main(int argc, char **argv)
 	}
 	encoder_controls(encoder, height);
 
-	request_buffers(isp, capture, V4L2_MEMORY_MMAP, CAMERA_BUFFERS, "ISP camera buffers");
+	/* Allocate the encoder's large DMA buffers before the ISP queue. */
 	request_buffers(encoder, output, V4L2_MEMORY_DMABUF, CAMERA_BUFFERS, "Cedrus DMA-BUF slots");
 	request_buffers(encoder, capture, V4L2_MEMORY_MMAP, CODED_BUFFERS, "Cedrus bitstream buffers");
 
+	for (unsigned int i = 0; i < CODED_BUFFERS; i++) {
+		coded[i] = map_buffer(encoder, capture, i);
+		queue_capture(encoder, i);
+	}
+	stream(encoder, output, true, "Cedrus raw STREAMON");
+	stream(encoder, capture, true, "Cedrus coded STREAMON");
+
+	request_buffers(isp, capture, V4L2_MEMORY_MMAP, CAMERA_BUFFERS, "ISP camera buffers");
 	for (unsigned int i = 0; i < CAMERA_BUFFERS; i++)
 		exported[i] = export_camera(isp, i, width, height, padded_height,
 					    isp_format.sizeimage);
-	for (unsigned int i = 0; i < CODED_BUFFERS; i++) {
-		coded[i] = map_buffer(encoder, capture, i, PROT_READ | PROT_WRITE);
-		queue_capture(encoder, i);
-	}
-
-	stream(encoder, output, true, "Cedrus raw STREAMON");
-	stream(encoder, capture, true, "Cedrus coded STREAMON");
 	stream(isp, capture, true, "ISP STREAMON");
 
 	for (unsigned int i = 0; i < frames + WARMUP_FRAMES; i++) {
