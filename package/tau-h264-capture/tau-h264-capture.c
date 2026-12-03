@@ -23,6 +23,8 @@
 #define WARMUP_FRAMES 2
 #define TIMING_HISTORY 4
 #define TIMING_GAPS 16
+#define SLOW_WRITE_US 50000
+#define TIMING_SLOW_WRITES 16
 
 struct mapping {
 	void *data;
@@ -36,6 +38,7 @@ struct frame_timing {
 	int64_t submitted_us;
 	int64_t encoded_us;
 	int64_t requeued_us;
+	int64_t write_started_us;
 	int64_t written_us;
 };
 
@@ -46,10 +49,19 @@ struct gap_timing {
 	struct frame_timing frames[TIMING_HISTORY];
 };
 
+struct slow_write {
+	uint32_t sequence, bytes;
+	int64_t start_us, end_us;
+};
+
 struct capture_timing {
 	unsigned int frame_count, gap_count;
+	unsigned int slow_write_count;
+	uint64_t payload_bytes;
+	int64_t max_write_us;
 	struct frame_timing frames[TIMING_HISTORY];
 	struct gap_timing gaps[TIMING_GAPS];
+	struct slow_write slow_writes[TIMING_SLOW_WRITES];
 };
 
 static void fail(const char *message)
@@ -313,11 +325,57 @@ static void report_gap_timing(const struct capture_timing *timing)
 			fprintf(stderr, "Capture timing frame: seq=%" PRIu32
 				" capture_us=%" PRId64 " dequeued_us=%" PRId64
 				" submitted_us=%" PRId64 " encoded_us=%" PRId64
-				" requeued_us=%" PRId64 " written_us=%" PRId64 "\n",
+				" requeued_us=%" PRId64 " write_started_us=%" PRId64
+				" written_us=%" PRId64 "\n",
 				frame->sequence, frame->capture_us, frame->dequeued_us,
 				frame->submitted_us, frame->encoded_us, frame->requeued_us,
-				frame->written_us);
+				frame->write_started_us, frame->written_us);
 		}
+	}
+}
+
+static void record_write_timing(struct capture_timing *timing,
+				struct frame_timing *frame, uint32_t bytes, int snapshot_fd)
+{
+	unsigned int index;
+	int64_t elapsed;
+
+	frame->written_us = monotonic_us();
+	elapsed = frame->written_us - frame->write_started_us;
+	timing->payload_bytes += bytes;
+	if (elapsed > timing->max_write_us)
+		timing->max_write_us = elapsed;
+	if (elapsed < SLOW_WRITE_US)
+		return;
+
+	index = timing->slow_write_count++;
+	if (index == 0 && snapshot_fd >= 0 &&
+	    write(snapshot_fd, "1", 1) != 1)
+		perror("snapshot slow H.264 write");
+	if (index < TIMING_SLOW_WRITES)
+		timing->slow_writes[index] = (struct slow_write){
+			.sequence = frame->sequence, .bytes = bytes,
+			.start_us = frame->write_started_us, .end_us = frame->written_us,
+		};
+}
+
+static void report_write_timing(const struct capture_timing *timing)
+{
+	unsigned int stored = timing->slow_write_count;
+
+	if (stored > TIMING_SLOW_WRITES)
+		stored = TIMING_SLOW_WRITES;
+	fprintf(stderr, "Write timing: frames=%u bytes=%" PRIu64 " max_us=%" PRId64
+		" threshold_us=%d slow=%u histories=%u\n",
+		timing->frame_count, timing->payload_bytes, timing->max_write_us,
+		SLOW_WRITE_US, timing->slow_write_count, stored);
+	for (unsigned int i = 0; i < stored; i++) {
+		const struct slow_write *sample = &timing->slow_writes[i];
+
+		fprintf(stderr, "Slow write: seq=%" PRIu32 " bytes=%" PRIu32
+			" start_us=%" PRId64 " end_us=%" PRId64 " elapsed_us=%" PRId64 "\n",
+			sample->sequence, sample->bytes, sample->start_us,
+			sample->end_us, sample->end_us - sample->start_us);
 	}
 }
 
@@ -337,9 +395,10 @@ int main(int argc, char **argv)
 	uint32_t last_sequence = 0;
 	const char *buffer_option;
 	const char *timing_option;
+	const char *snapshot_path;
 	unsigned long count;
 	char *end;
-	int isp, encoder;
+	int isp, encoder, snapshot_fd = -1;
 	FILE *file;
 
 	if (argc == 3 && !strcmp(argv[1], "--release-file-cache")) {
@@ -375,6 +434,11 @@ int main(int argc, char **argv)
 		timing = calloc(1, sizeof(*timing));
 		if (!timing)
 			check(-1, "allocate capture timing");
+		snapshot_path = getenv("TAU_CAPTURE_TRACE_SNAPSHOT");
+		if (snapshot_path) {
+			snapshot_fd = open(snapshot_path, O_WRONLY | O_CLOEXEC);
+			check(snapshot_fd, snapshot_path);
+		}
 	}
 
 	file = fopen(argv[6], "wb");
@@ -485,10 +549,12 @@ int main(int argc, char **argv)
 
 		if (packet.index || !packet.bytesused || packet.bytesused > coded.length)
 			fail("Cedrus returned an invalid H.264 payload.");
+		if (frame_timing)
+			frame_timing->write_started_us = monotonic_us();
 		if (fwrite(coded.data, 1, packet.bytesused, file) != packet.bytesused)
 			check(-1, "write H.264 output");
 		if (frame_timing)
-			frame_timing->written_us = monotonic_us();
+			record_write_timing(timing, frame_timing, packet.bytesused, snapshot_fd);
 		queue_capture(encoder, packet.index);
 	}
 
@@ -502,7 +568,10 @@ int main(int argc, char **argv)
 			gaps);
 	if (timing) {
 		report_gap_timing(timing);
+		report_write_timing(timing);
 		free(timing);
 	}
+	if (snapshot_fd >= 0)
+		check(close(snapshot_fd), "close trace snapshot");
 	return EXIT_SUCCESS;
 }
