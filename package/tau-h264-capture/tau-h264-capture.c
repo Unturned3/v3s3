@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sysexits.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -45,7 +46,25 @@ static void xioctl(int fd, unsigned long request, void *arg, const char *name)
 	do {
 		ret = ioctl(fd, request, arg);
 	} while (ret < 0 && errno == EINTR);
+	if (ret < 0 && errno == ENOMEM &&
+	    (request == VIDIOC_REQBUFS || request == VIDIOC_STREAMON)) {
+		perror(name);
+		exit(EX_TEMPFAIL);
+	}
 	check(ret, name);
+}
+
+static void release_file_cache(const char *path)
+{
+	int fd = open(path, O_RDWR | O_CLOEXEC);
+	int error;
+
+	check(fd, path);
+	check(fdatasync(fd), "flush MP4");
+	error = posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+	if (error)
+		fprintf(stderr, "Release MP4 cache: %s\n", strerror(error));
+	check(close(fd), "close MP4");
 }
 
 static struct v4l2_pix_format set_format(int fd, enum v4l2_buf_type type,
@@ -232,6 +251,10 @@ int main(int argc, char **argv)
 	int isp, encoder;
 	FILE *file;
 
+	if (argc == 3 && !strcmp(argv[1], "--release-file-cache")) {
+		release_file_cache(argv[2]);
+		return EXIT_SUCCESS;
+	}
 	if (argc != 7)
 		fail("Usage: tau-h264-capture ISP ENCODER WIDTH HEIGHT FRAMES OUTPUT.h264");
 	if (!strcmp(argv[3], "1920") && !strcmp(argv[4], "1080")) {

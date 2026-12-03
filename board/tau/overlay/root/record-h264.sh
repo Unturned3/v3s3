@@ -98,13 +98,22 @@ v4l2-ctl -d "$sensor" -c "test_pattern=0,horizontal_blanking=$hblank,vertical_bl
 v4l2-ctl -d "$sensor" -c "exposure=${TAU_EXPOSURE:-$exposure},analogue_gain=${TAU_ANALOGUE_GAIN:-180},digital_gain=${TAU_DIGITAL_GAIN:-1536}"
 
 printf 'Recording %s frames at %sx%s and %s fps\n' "$frames" "$width" "$height" "$fps" >&2
-tau-h264-capture "$capture" "$encoder" "$width" "$height" "$frames" "$work/clip.h264" \
-	2>"$work/capture.log" &
-capture_pid=$!
-if ! wait "$capture_pid"; then
-	stream_failed "Camera capture or encoding failed."
-fi
-capture_pid=
+for attempt in 1 2 3; do
+	tau-h264-capture "$capture" "$encoder" "$width" "$height" "$frames" "$work/clip.h264" \
+		2>"$work/capture.log" &
+	capture_pid=$!
+	status=0
+	wait "$capture_pid" || status=$?
+	capture_pid=
+	[ "$status" -ne 0 ] || break
+	# EX_TEMPFAIL reports ENOMEM while setting up the DMA queues.
+	if [ "$status" -ne 75 ] || [ "$attempt" -eq 3 ]; then
+		stream_failed "Camera capture or encoding failed."
+	fi
+	cat "$work/capture.log" >&2
+	printf '%s\n' "Retrying DMA allocation after closing the queues." >&2
+	sleep 1
+done
 [ -s "$work/clip.h264" ] || stream_failed "Cedrus returned no H.264 frames."
 cat "$work/capture.log" >&2
 
@@ -113,10 +122,12 @@ ffmpeg -nostdin -loglevel error -xerror \
 	-r "$fps" -f h264 -i "$work/clip.h264" -map 0:v:0 -c:v copy \
 	-bsf:v "h264_metadata=video_full_range_flag=1:matrix_coefficients=6,$timing" \
 	-movflags +faststart "$work/clip.mp4"
+rm "$work/clip.h264"
 encoded=$(ffmpeg -nostdin -loglevel error -xerror -i "$work/clip.mp4" \
 	-map 0:v:0 -c:v copy -f framecrc - |
 	awk '/^0,/ { count++ } END { print count + 0 }')
 [ "$encoded" -eq "$frames" ] || stream_failed "Expected $frames encoded frames, got $encoded."
+tau-h264-capture --release-file-cache "$work/clip.mp4"
 mv -nT "$work/clip.mp4" "$output"
 [ ! -e "$work/clip.mp4" ] || die "Output already exists: $output"
 printf 'Saved %s\n' "$output"
