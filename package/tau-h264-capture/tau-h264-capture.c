@@ -5,6 +5,7 @@
 #include <linux/videodev2.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -25,6 +26,8 @@
 #define TIMING_GAPS 16
 #define SLOW_WRITE_US 50000
 #define TIMING_SLOW_WRITES 16
+#define WRITE_QUEUE_BYTES (2 * 1024 * 1024)
+#define WRITE_QUEUE_PACKETS 128
 
 struct mapping {
 	void *data;
@@ -38,8 +41,7 @@ struct frame_timing {
 	int64_t submitted_us;
 	int64_t encoded_us;
 	int64_t requeued_us;
-	int64_t write_started_us;
-	int64_t written_us;
+	int64_t cedrus_requeued_us;
 };
 
 struct gap_timing {
@@ -56,12 +58,32 @@ struct slow_write {
 
 struct capture_timing {
 	unsigned int frame_count, gap_count;
-	unsigned int slow_write_count;
+	unsigned int written_frames, slow_write_count;
 	uint64_t payload_bytes;
 	int64_t max_write_us;
 	struct frame_timing frames[TIMING_HISTORY];
 	struct gap_timing gaps[TIMING_GAPS];
 	struct slow_write slow_writes[TIMING_SLOW_WRITES];
+};
+
+struct queued_packet {
+	size_t offset, size;
+	uint32_t sequence;
+};
+
+struct output_writer {
+	FILE *file;
+	struct capture_timing *timing;
+	int snapshot_fd;
+	pthread_t thread;
+	pthread_mutex_t lock;
+	pthread_cond_t ready;
+	unsigned char *data;
+	struct queued_packet packets[WRITE_QUEUE_PACKETS];
+	unsigned int head, count, peak_count;
+	size_t offset, used, peak_used;
+	bool finished;
+	int error;
 };
 
 static void fail(const char *message)
@@ -325,23 +347,22 @@ static void report_gap_timing(const struct capture_timing *timing)
 			fprintf(stderr, "Capture timing frame: seq=%" PRIu32
 				" capture_us=%" PRId64 " dequeued_us=%" PRId64
 				" submitted_us=%" PRId64 " encoded_us=%" PRId64
-				" requeued_us=%" PRId64 " write_started_us=%" PRId64
-				" written_us=%" PRId64 "\n",
+				" requeued_us=%" PRId64 " cedrus_requeued_us=%" PRId64 "\n",
 				frame->sequence, frame->capture_us, frame->dequeued_us,
 				frame->submitted_us, frame->encoded_us, frame->requeued_us,
-				frame->write_started_us, frame->written_us);
+				frame->cedrus_requeued_us);
 		}
 	}
 }
 
 static void record_write_timing(struct capture_timing *timing,
-				struct frame_timing *frame, uint32_t bytes, int snapshot_fd)
+				uint32_t sequence, uint32_t bytes, int64_t start_us,
+				int64_t end_us, int snapshot_fd)
 {
 	unsigned int index;
-	int64_t elapsed;
+	int64_t elapsed = end_us - start_us;
 
-	frame->written_us = monotonic_us();
-	elapsed = frame->written_us - frame->write_started_us;
+	timing->written_frames++;
 	timing->payload_bytes += bytes;
 	if (elapsed > timing->max_write_us)
 		timing->max_write_us = elapsed;
@@ -354,8 +375,8 @@ static void record_write_timing(struct capture_timing *timing,
 		perror("snapshot slow H.264 write");
 	if (index < TIMING_SLOW_WRITES)
 		timing->slow_writes[index] = (struct slow_write){
-			.sequence = frame->sequence, .bytes = bytes,
-			.start_us = frame->write_started_us, .end_us = frame->written_us,
+			.sequence = sequence, .bytes = bytes,
+			.start_us = start_us, .end_us = end_us,
 		};
 }
 
@@ -367,7 +388,7 @@ static void report_write_timing(const struct capture_timing *timing)
 		stored = TIMING_SLOW_WRITES;
 	fprintf(stderr, "Write timing: frames=%u bytes=%" PRIu64 " max_us=%" PRId64
 		" threshold_us=%d slow=%u histories=%u\n",
-		timing->frame_count, timing->payload_bytes, timing->max_write_us,
+		timing->written_frames, timing->payload_bytes, timing->max_write_us,
 		SLOW_WRITE_US, timing->slow_write_count, stored);
 	for (unsigned int i = 0; i < stored; i++) {
 		const struct slow_write *sample = &timing->slow_writes[i];
@@ -377,6 +398,128 @@ static void report_write_timing(const struct capture_timing *timing)
 			sample->sequence, sample->bytes, sample->start_us,
 			sample->end_us, sample->end_us - sample->start_us);
 	}
+}
+
+static size_t packet_first_part(const struct queued_packet *packet)
+{
+	size_t end_space = WRITE_QUEUE_BYTES - packet->offset;
+
+	return packet->size < end_space ? packet->size : end_space;
+}
+
+static void *write_output(void *arg)
+{
+	struct output_writer *writer = arg;
+	int error = 0;
+
+	pthread_mutex_lock(&writer->lock);
+	for (;;) {
+		struct queued_packet packet;
+		size_t first, rest;
+		int64_t start_us;
+
+		while (!writer->count && !writer->finished)
+			pthread_cond_wait(&writer->ready, &writer->lock);
+		if (!writer->count)
+			break;
+
+		/* Keep the packet reserved until both writes have finished. */
+		packet = writer->packets[writer->head];
+		pthread_mutex_unlock(&writer->lock);
+		first = packet_first_part(&packet);
+		rest = packet.size - first;
+		start_us = writer->timing ? monotonic_us() : 0;
+		if (fwrite(writer->data + packet.offset, 1, first, writer->file) != first ||
+		    (rest && fwrite(writer->data, 1, rest, writer->file) != rest))
+			error = errno ? errno : EIO;
+		if (!error && writer->timing)
+			record_write_timing(writer->timing, packet.sequence, packet.size,
+					    start_us, monotonic_us(), writer->snapshot_fd);
+		pthread_mutex_lock(&writer->lock);
+		if (error) {
+			writer->error = error;
+			break;
+		}
+		writer->head = (writer->head + 1) % WRITE_QUEUE_PACKETS;
+		writer->count--;
+		writer->used -= packet.size;
+	}
+	pthread_mutex_unlock(&writer->lock);
+
+	if (fclose(writer->file) && !error) {
+		pthread_mutex_lock(&writer->lock);
+		writer->error = errno ? errno : EIO;
+		pthread_mutex_unlock(&writer->lock);
+	}
+	return NULL;
+}
+
+static void check_thread(int error, const char *name)
+{
+	if (error) {
+		errno = error;
+		check(-1, name);
+	}
+}
+
+static void start_writer(struct output_writer *writer)
+{
+	/* Touch the queue before streaming so the first copies need no page faults. */
+	writer->data = malloc(WRITE_QUEUE_BYTES);
+	if (!writer->data)
+		check(-1, "allocate H.264 write queue");
+	for (size_t offset = 0; offset < WRITE_QUEUE_BYTES; offset += 4096)
+		((volatile unsigned char *)writer->data)[offset] = 0;
+	((volatile unsigned char *)writer->data)[WRITE_QUEUE_BYTES - 1] = 0;
+	check_thread(pthread_mutex_init(&writer->lock, NULL), "initialize H.264 write lock");
+	check_thread(pthread_cond_init(&writer->ready, NULL), "initialize H.264 write condition");
+	check_thread(pthread_create(&writer->thread, NULL, write_output, writer),
+		     "start H.264 writer");
+}
+
+static int enqueue_packet(struct output_writer *writer, const void *data,
+			  size_t size, uint32_t sequence)
+{
+	struct queued_packet packet = {
+		.offset = writer->offset, .size = size, .sequence = sequence,
+	};
+	size_t first = packet_first_part(&packet);
+	int error;
+
+	pthread_mutex_lock(&writer->lock);
+	error = writer->error;
+	if (!error && (size > WRITE_QUEUE_BYTES - writer->used ||
+		       writer->count == WRITE_QUEUE_PACKETS))
+		error = ENOBUFS;
+	if (!error) {
+		memcpy(writer->data + packet.offset, data, first);
+		if (first < size)
+			memcpy(writer->data, (const unsigned char *)data + first, size - first);
+		writer->packets[(writer->head + writer->count) % WRITE_QUEUE_PACKETS] = packet;
+		writer->offset = (writer->offset + size) % WRITE_QUEUE_BYTES;
+		writer->used += size;
+		writer->count++;
+		if (writer->used > writer->peak_used)
+			writer->peak_used = writer->used;
+		if (writer->count > writer->peak_count)
+			writer->peak_count = writer->count;
+		pthread_cond_signal(&writer->ready);
+	}
+	pthread_mutex_unlock(&writer->lock);
+	return error;
+}
+
+static int finish_writer(struct output_writer *writer)
+{
+	pthread_mutex_lock(&writer->lock);
+	writer->finished = true;
+	pthread_cond_signal(&writer->ready);
+	pthread_mutex_unlock(&writer->lock);
+	check_thread(pthread_join(writer->thread, NULL), "join H.264 writer");
+	pthread_cond_destroy(&writer->ready);
+	pthread_mutex_destroy(&writer->lock);
+	free(writer->data);
+	return writer->error;
 }
 
 int main(int argc, char **argv)
@@ -389,6 +532,7 @@ int main(int argc, char **argv)
 	struct v4l2_pix_format isp_format, raw_format;
 	struct mapping coded;
 	struct capture_timing *timing = NULL;
+	struct output_writer writer = { .snapshot_fd = -1 };
 	int exported[MAX_CAMERA_BUFFERS];
 	int64_t first_timestamp = 0, last_timestamp = 0;
 	uint64_t gaps = 0;
@@ -398,8 +542,7 @@ int main(int argc, char **argv)
 	const char *snapshot_path;
 	unsigned long count;
 	char *end;
-	int isp, encoder, snapshot_fd = -1;
-	FILE *file;
+	int isp, encoder, queue_error = 0, write_error;
 
 	if (argc == 3 && !strcmp(argv[1], "--release-file-cache")) {
 		release_file_cache(argv[2]);
@@ -436,14 +579,15 @@ int main(int argc, char **argv)
 			check(-1, "allocate capture timing");
 		snapshot_path = getenv("TAU_CAPTURE_TRACE_SNAPSHOT");
 		if (snapshot_path) {
-			snapshot_fd = open(snapshot_path, O_WRONLY | O_CLOEXEC);
-			check(snapshot_fd, snapshot_path);
+			writer.snapshot_fd = open(snapshot_path, O_WRONLY | O_CLOEXEC);
+			check(writer.snapshot_fd, snapshot_path);
 		}
 	}
 
-	file = fopen(argv[6], "wb");
-	if (!file)
+	writer.file = fopen(argv[6], "wb");
+	if (!writer.file)
 		check(-1, argv[6]);
+	writer.timing = timing;
 	isp = open(argv[1], O_RDWR | O_NONBLOCK | O_CLOEXEC);
 	check(isp, argv[1]);
 	encoder = open(argv[2], O_RDWR | O_NONBLOCK | O_CLOEXEC);
@@ -477,6 +621,7 @@ int main(int argc, char **argv)
 	for (unsigned int i = 0; i < camera_buffers; i++)
 		exported[i] = export_camera(isp, i, width, height, padded_height,
 					    isp_format.sizeimage);
+	start_writer(&writer);
 	stream(isp, capture, true, "ISP STREAMON");
 	fprintf(stderr, "ISP buffers: %u allocated, %u queued for capture\n",
 		isp_allocated, camera_buffers);
@@ -549,19 +694,27 @@ int main(int argc, char **argv)
 
 		if (packet.index || !packet.bytesused || packet.bytesused > coded.length)
 			fail("Cedrus returned an invalid H.264 payload.");
-		if (frame_timing)
-			frame_timing->write_started_us = monotonic_us();
-		if (fwrite(coded.data, 1, packet.bytesused, file) != packet.bytesused)
-			check(-1, "write H.264 output");
-		if (frame_timing)
-			record_write_timing(timing, frame_timing, packet.bytesused, snapshot_fd);
+		queue_error = enqueue_packet(&writer, coded.data, packet.bytesused, camera.sequence);
 		queue_capture(encoder, packet.index);
+		if (queue_error)
+			break;
+		if (frame_timing)
+			frame_timing->cedrus_requeued_us = monotonic_us();
 	}
 
 	stream(isp, capture, false, "ISP STREAMOFF");
 	stream(encoder, output, false, "Cedrus raw STREAMOFF");
 	stream(encoder, capture, false, "Cedrus coded STREAMOFF");
-	check(fclose(file), "close H.264 output");
+	write_error = finish_writer(&writer);
+	fprintf(stderr, "H.264 write queue: peak_bytes=%zu capacity_bytes=%d"
+		" peak_packets=%u capacity_packets=%d\n",
+		writer.peak_used, WRITE_QUEUE_BYTES, writer.peak_count, WRITE_QUEUE_PACKETS);
+	if (queue_error == ENOBUFS && !write_error)
+		fail("H.264 write queue overrun. Storage did not keep up with capture.");
+	if (write_error || queue_error) {
+		errno = write_error ? write_error : queue_error;
+		check(-1, "write H.264 output");
+	}
 	if (frames > 1 && last_timestamp > first_timestamp)
 		fprintf(stderr, "Encoded %u frames at %.2f fps with %" PRIu64 " ISP sequence gaps\n",
 			frames, (frames - 1) * 1000000.0 / (last_timestamp - first_timestamp),
@@ -571,7 +724,7 @@ int main(int argc, char **argv)
 		report_write_timing(timing);
 		free(timing);
 	}
-	if (snapshot_fd >= 0)
-		check(close(snapshot_fd), "close trace snapshot");
+	if (writer.snapshot_fd >= 0)
+		check(close(writer.snapshot_fd), "close trace snapshot");
 	return EXIT_SUCCESS;
 }
