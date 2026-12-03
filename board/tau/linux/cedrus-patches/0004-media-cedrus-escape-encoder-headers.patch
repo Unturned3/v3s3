@@ -1,0 +1,73 @@
+From fad4cd3fda2b84a3ca807de4a106acacba708377 Mon Sep 17 00:00:00 2001
+From: Tau <tau@localhost>
+Date: Thu, 3 Dec 2026 01:49:32 +0000
+Subject: [PATCH] media: cedrus: escape encoder headers after the Annex-B
+ prefix
+
+Keep emulation prevention enabled while writing RBSP data. At 4 fps
+the 1080p SPS can contain a raw emulation-prevention byte that a reader
+would strip, corrupting the VUI timing.
+---
+ .../media/sunxi/cedrus/cedrus_enc_h264.c       | 18 +++++++++---------
+ 1 file changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+index c55d8b0..fa53930 100755
+--- a/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
++++ b/drivers/staging/media/sunxi/cedrus/cedrus_enc_h264.c
+@@ -687,8 +687,10 @@ static void cedrus_enc_h264_job_configure_sps(struct cedrus_context *cedrus_ctx)
+ 	u8 profile_idc = job->profile_idc;
+ 	u8 header;
+ 
+-	/* Syntax element: Annex-B start code. */
++	/* The Annex-B prefix is outside the escaped NAL unit. */
++	cedrus_enc_h264_coded_eptb(dev, false);
+ 	cedrus_enc_h264_coded_u32(dev, 0x1);
++	cedrus_enc_h264_coded_eptb(dev, true);
+ 
+ 	header = cedrus_enc_h264_nalu_header(CENDRUS_ENC_H264_NALU_TYPE_SPS, 3);
+ 
+@@ -864,8 +866,10 @@ static void cedrus_enc_h264_job_configure_pps(struct cedrus_context *cedrus_ctx)
+ 	struct cedrus_enc_h264_state *state = &h264_ctx->state;
+ 	u8 header;
+ 
+-	/* Syntax element: Annex-B start code. */
++	/* The Annex-B prefix is outside the escaped NAL unit. */
++	cedrus_enc_h264_coded_eptb(dev, false);
+ 	cedrus_enc_h264_coded_u32(dev, 0x1);
++	cedrus_enc_h264_coded_eptb(dev, true);
+ 
+ 	header = cedrus_enc_h264_nalu_header(CENDRUS_ENC_H264_NALU_TYPE_PPS, 3);
+ 
+@@ -934,8 +938,10 @@ cedrus_enc_h264_job_configure_slice_header(struct cedrus_context *cedrus_ctx)
+ 	u8 nalu_type;
+ 	u8 header;
+ 
+-	/* Syntax element: Annex-B start code. */
++	/* The Annex-B prefix is outside the escaped NAL unit. */
++	cedrus_enc_h264_coded_eptb(dev, false);
+ 	cedrus_enc_h264_coded_u32(dev, 0x1);
++	cedrus_enc_h264_coded_eptb(dev, true);
+ 
+ 	if (job->frame_type == CEDRUS_ENC_H264_FRAME_TYPE_IDR)
+ 		nalu_type = CENDRUS_ENC_H264_NALU_TYPE_SLICE_IDR;
+@@ -1025,9 +1031,6 @@ static void cedrus_enc_h264_job_configure_headers(struct cedrus_context *ctx)
+ 	struct cedrus_enc_h264_state *state = &h264_ctx->state;
+ 	bool active = true;
+ 
+-	/* Disable emulation-prevention 0x3 byte. */
+-	cedrus_enc_h264_coded_eptb(dev, 0);
+-
+ 	while (active) {
+ 		switch (state->step) {
+ 		case CEDRUS_ENC_H264_STEP_START:
+@@ -1048,9 +1051,6 @@ static void cedrus_enc_h264_job_configure_headers(struct cedrus_context *ctx)
+ 		}
+ 	}
+ 
+-	/* Enable emulation-prevention 0x3 byte. */
+-	cedrus_enc_h264_coded_eptb(dev, 1);
+-
+ 	/* Wait for sync idle. */
+ 	cedrus_poll(dev, VE_RESET_REG,
+ 		    VE_RESET_CACHE_SYNC_IDLE |
