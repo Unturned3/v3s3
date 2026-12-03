@@ -81,10 +81,11 @@ test "$(wc -c < /tmp/tau-1080p.nv12)" -eq 3110400
   raw-only build. If `/sys/bus/i2c/devices/1-0010/driver` is absent after
   that error, run `echo 1-0010 > /sys/bus/i2c/drivers_probe` as root and
   check the graph again.
-- **DMA buffers under memory pressure.** The standard image reserves
-  16 MiB of CMA. Repeated large captures to files can fail buffer
-  allocation even with free system memory. A fresh boot recovered
-  allocation on the test card.
+- **DMA buffers under memory pressure.** On the original 16 MiB CMA
+  configuration, repeated large captures to files could fail buffer
+  allocation with free system memory. The H.264 image reserves 32 MiB
+  and shares the ISP buffers with Cedrus. See the
+  [allocation measurements and recording commands](h264.md#shared-buffer-recording-at-1080p--2026-12-03).
 - **Full sensor resolution.** The ISP capture node is limited to
   3264×2448 and requires matching input and output dimensions. The
   IMX219's 3280×2464 mode exceeds that limit.
